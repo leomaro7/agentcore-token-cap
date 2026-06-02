@@ -1,14 +1,14 @@
-# Securely Exposing Amazon Bedrock AgentCore Runtime via API Gateway
+# API Gateway を介した Amazon Bedrock AgentCore Runtime の安全な公開
 
-**Disclaimer**: This is sample code, for non-production usage. You should work with your security and legal teams to meet your organizational security, regulatory and compliance requirements before deployment.
+**免責事項**: これはサンプルコードであり、本番環境での利用を想定していません。デプロイ前に、組織のセキュリティ・規制・コンプライアンス要件を満たすため、セキュリティおよび法務チームと連携してください。
 
-An example AWS CDK architecture for exposing [Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock/latest/userguide/agentcore.html) via a public [Amazon API Gateway](https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html), deployed as a single AWS CDK stack. This sample demonstrates five security best practices for production agent deployments, including session validation and rate limiting.
+[Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock/latest/userguide/agentcore.html) を、パブリックな [Amazon API Gateway](https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html) 経由で公開するための AWS CDK アーキテクチャの例です。単一の AWS CDK スタックとしてデプロイされます。このサンプルでは、本番エージェントデプロイのための 5 つのセキュリティベストプラクティス（セッション検証やレート制限を含む）を示します。
 
-## Architecture
+## アーキテクチャ
 
-![Architecture Diagram](img/archi.jpg)
+![アーキテクチャ図](img/archi.jpg)
 
-## Request Flow
+## リクエストフロー
 
 ```mermaid
 sequenceDiagram
@@ -31,6 +31,10 @@ sequenceDiagram
     A->>A: Validate UUID v4 format
     A->>A: compositeSessionId =<br/>sha256(uuid:jwtSub)
 
+    A->>D: GetItem DAILY_TOKENS#sub#jstDay<br/>GetItem WEEKLY_TOKENS#sub#jstWeek
+    D-->>A: totalTokens (or none)
+    A->>A: deny if daily >= MAX_DAILY_TOKENS<br/>or weekly >= MAX_WEEKLY_TOKENS
+
     alt New session
         A->>D: UpdateItem USER#sub<br/>condition: sessionCount < MAX
         D-->>A: OK / ConditionalCheckFailed
@@ -44,65 +48,82 @@ sequenceDiagram
         A-->>G: Deny (fail-secure)
         G-->>C: 401 / 403
     else All checks pass
-        A-->>G: Allow<br/>context { compositeSessionId }
+        A-->>G: Allow<br/>context { userId, compositeSessionId }
         G->>P: Invoke proxy<br/>(with authorizer context)
         P->>R: InvokeAgentRuntime<br/>runtimeSessionId = compositeSessionId
-        R-->>P: Agent response (stream)
+        R-->>P: Agent response (stream + _tokenUsage)
         P-->>G: 200 + body
         G-->>C: 200 + agent response
+        P->>D: UpdateItem DAILY_TOKENS#sub#jstDay<br/>UpdateItem WEEKLY_TOKENS#sub#jstWeek<br/>ADD inputTokens, outputTokens, totalTokens
     end
 ```
 
-## Security Controls
+## セキュリティコントロール
 
-### 1. Inbound Security
+### 1. インバウンドセキュリティ
 
-All requests pass through a REST API Gateway with a REQUEST-type Lambda Authorizer. The authorizer validates Cognito-issued JWTs (signature, expiry, issuer) and the UUID v4 format of the `X-Session-Id` header before allowing any request through. No request reaches the agent without passing all checks.
+すべてのリクエストは、REQUEST タイプの Lambda Authorizer を備えた REST API Gateway を通過します。Authorizer は、リクエストを通過させる前に、Cognito が発行した JWT（署名・有効期限・発行者）と `X-Session-Id` ヘッダーの UUID v4 形式を検証します。すべてのチェックを通過しない限り、いかなるリクエストもエージェントには到達しません。
 
-### 2. Outbound Security
+### 2. アウトバウンドセキュリティ
 
-The Proxy Lambda runs in a VPC with private subnets only, no Internet Gateway and no NAT Gateway. The only reachable services are those with configured VPC endpoints (DynamoDB, CloudWatch, Bedrock AgentCore, Lambda). No Lambda function in the VPC can reach the internet.
+Proxy Lambda は、プライベートサブネットのみで構成された VPC 内で実行され、インターネットゲートウェイも NAT ゲートウェイも持ちません。到達可能なサービスは、VPC エンドポイントが構成されているもの（DynamoDB、CloudWatch、Bedrock AgentCore、Lambda）のみです。VPC 内のどの Lambda 関数もインターネットには到達できません。
 
-### 3. Runtime Direct Access Prevention
+### 3. Runtime への直接アクセスの防止
 
-Two independent gates prevent anyone from bypassing API Gateway to reach the Runtime directly:
+API Gateway を迂回して Runtime に直接到達することを防ぐため、2 つの独立したゲートが存在します。
 
-1. **VPC endpoint policy** — the Bedrock AgentCore VPC endpoint has an IAM policy that allows only the Proxy Lambda's execution role to invoke the Runtime. An explicit Deny statement blocks all other principals. This controls _who can use the endpoint_.
-2. **Runtime resource-based policy** — applied to both the Runtime and its `DEFAULT` endpoint via a CDK `AwsCustomResource`. It denies any invocation whose `aws:SourceVpce` does not match this stack's endpoint. This controls _what the Runtime itself accepts_, independent of the network path. Even if another principal in the account gained `bedrock-agentcore:InvokeAgentRuntime` and a different network path, the Runtime would still reject the call.
+1. **VPC エンドポイントポリシー** — Bedrock AgentCore の VPC エンドポイントには、Proxy Lambda の実行ロールのみが Runtime を呼び出すことを許可する IAM ポリシーが設定されています。明示的な Deny ステートメントが、他のすべてのプリンシパルをブロックします。これは「_誰がエンドポイントを利用できるか_」を制御します。
+2. **Runtime のリソースベースポリシー** — CDK の `AwsCustomResource` を介して Runtime とその `DEFAULT` エンドポイントの両方に適用されます。`aws:SourceVpce` がこのスタックのエンドポイントと一致しない呼び出しをすべて拒否します。これは、ネットワーク経路とは独立して「_Runtime 自体が何を受け入れるか_」を制御します。たとえアカウント内の別のプリンシパルが `bedrock-agentcore:InvokeAgentRuntime` 権限と別のネットワーク経路を得たとしても、Runtime は依然としてその呼び出しを拒否します。
 
-Together these give two layers: compromise of one does not expose the Runtime. Direct invocations from outside the VPC (for example, `scripts/test-agent-direct.ts` from a developer laptop) are rejected with `AccessDeniedException` — the only valid path is **API Gateway → Authorizer → Proxy Lambda → VPC endpoint → Runtime**.
+これら 2 つにより、二重の層が得られます。一方が侵害されても Runtime は露出しません。VPC 外からの直接呼び出し（例: 開発者のラップトップからの `scripts/test-agent-direct.ts`）は `AccessDeniedException` で拒否されます。唯一の有効な経路は **API Gateway → Authorizer → Proxy Lambda → VPC エンドポイント → Runtime** です。
 
-### 5. Rate Limiting & Throttling
+### 4. レート制限とスロットリング
 
-The Lambda Authorizer enforces per-user session limits and per-session invocation limits using DynamoDB atomic counters. This prevents resource exhaustion and cost abuse:
+Lambda Authorizer は、DynamoDB のアトミックカウンターを使用して、ユーザーごとのセッション数の制限とセッションごとの呼び出し数の制限を強制します。これにより、リソースの枯渇とコストの濫用を防ぎます。
 
-- **Max sessions per user** (default: 5), prevents a single user from creating unlimited agent sessions
-- **Max invocations per session** (default: 100), prevents unlimited calls within a session
-- **Session TTL** (default: 24 hours), throttle records auto-expire via DynamoDB TTL
+- **ユーザーごとの最大セッション数**（デフォルト: 5）。単一ユーザーが無制限にエージェントセッションを作成することを防ぎます
+- **セッションごとの最大呼び出し数**（デフォルト: 100）。セッション内での無制限な呼び出しを防ぎます
+- **セッション TTL**（デフォルト: 24 時間）。スロットルレコードは DynamoDB TTL によって自動的に期限切れになります
 
-Limits are configurable via environment variables (`MAX_SESSIONS_PER_USER`, `MAX_INVOCATIONS_PER_SESSION`, `SESSION_TTL_HOURS`). The dedicated throttle table uses a single `pk` string partition key with synthetic prefixed keys (`USER#<sub>`, `INVOCATIONS#<compositeSessionId>`).
+制限は環境変数（`MAX_SESSIONS_PER_USER`、`MAX_INVOCATIONS_PER_SESSION`、`SESSION_TTL_HOURS`）で設定可能です。専用のスロットルテーブルは、単一の `pk` 文字列パーティションキーと、プレフィックス付きの合成キー（`USER#<sub>`、`INVOCATIONS#<compositeSessionId>`、`DAILY_TOKENS#<sub>#<YYYY-MM-DD>`、`WEEKLY_TOKENS#<sub>#<YYYY-MM-DD>`）を使用します。
 
-## Project Structure
+### 5. ユーザーごとのトークン予算（日次＋週次、token-cap 拡張）
+
+リクエスト数のスロットリングだけでは、トークンレベルのコストスパイクを防ぐことはできません。単一ユーザーが 1 回の巨大なプロンプトで予算を使い果たす可能性があります。このサンプルは、アップストリームの `aws-samples/sample-expose-agentcore-via-api-gateway` リファレンスを、**ユーザーごとの日次キャップと週次キャップの二段構え**で拡張しています。予算の集計境界はすべて **JST（日本標準時、UTC+9）** で、日次は JST 0:00、週次は JST の月曜 0:00 にリセットされます。
+
+- Strands エージェント（`agent/handler.py`）は、ストリーミング中に Bedrock Converse のメタデータイベントを検査し、入力／出力トークンを累積し、ストリーム終了時に `_tokenUsage` センチネルイベントを発行します。
+- Proxy Lambda（`lambda/gateway/index.ts`）は、AgentCore のレスポンスストリームをバッファリングしながらクライアントへ分岐（tee）して返します。ストリーム終了後、バッファからセンチネルをパースし、消費されたトークンを DynamoDB の `ADD`（アトミックなインクリメント）を介して `DAILY_TOKENS#<sub>#<JST日付>` と `WEEKLY_TOKENS#<sub>#<JST週の月曜>` の両方の行に書き込みます。
+- Lambda Authorizer（`lambda/authorizer/index.ts`）は、すべてのリクエストで日次・週次の両カウンターを読み取り、日次が `MAX_DAILY_TOKENS_PER_USER`（デフォルト: 100,000 トークン／ユーザー／日）を超えていれば `DAILY_TOKEN_LIMIT_EXCEEDED`、週次が `MAX_WEEKLY_TOKENS_PER_USER`（デフォルト: 500,000 トークン／ユーザー／週）を超えていれば `WEEKLY_TOKEN_LIMIT_EXCEEDED` で拒否します。DAILY_TOKENS の行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）、WEEKLY_TOKENS の行は `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
+
+JST 週は月曜 0:00 起算（月曜〜日曜）です。日次キャップが単一日のバーストを抑え、週次キャップが「平日しか使わない」企業利用での現実的な上限として機能します。制限は環境変数（`MAX_DAILY_TOKENS_PER_USER`、`MAX_WEEKLY_TOKENS_PER_USER`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`）で設定可能です。
+
+**留意すべきトレードオフ:**
+
+- このキャップは **事後的（post-hoc）** に強制されます。トークン消費量はエージェントの処理完了後にしかわからないため、ユーザーは 1 回の呼び出し分だけしきい値を超過できてしまいます。厳密な保証が必要な場合は、モデルの `max_tokens` も制約し、巨大なプロンプトをプロキシで拒否してください。
+- 日次・週次の区切りは **JST（UTC+9）** です。JST は夏時間がないため固定オフセットで正確です。別のタイムゾーンや週の起点が必要な場合は `lambda/shared/period.ts` の `jstDateString()` / `jstWeekStartString()` を調整してください。
+- トークンの集計は、Strands のストリームイベントが Bedrock の `metadata.usage` を表面化することに依存しています。フレームワークを差し替える場合は、`agent/handler.py` の `_extract_usage` 関数を再検証してください。
+
+## プロジェクト構成
 
 ```
 agentcore-runtime-security-sample/
-├── bin/app.ts                          # CDK app entry point
-├── lib/agentcore-security-stack.ts     # Single CDK stack (all resources)
+├── bin/app.ts                          # CDK アプリのエントリポイント
+├── lib/agentcore-security-stack.ts     # 単一の CDK スタック（全リソース）
 ├── lambda/
-│   ├── authorizer/index.ts             # JWT validation + composite hashing + throttling
-│   ├── gateway/index.ts                # Thin proxy → AgentCore Runtime
-│   └── shared/types.ts                 # Shared TypeScript interfaces
+│   ├── authorizer/index.ts             # JWT 検証 + 合成ハッシュ + スロットリング
+│   ├── gateway/index.ts                # 薄いプロキシ → AgentCore Runtime
+│   └── shared/types.ts                 # 共有 TypeScript インターフェース
 ├── agent/
-│   ├── handler.py                      # Strands Agent (Python, deployed to Runtime)
+│   ├── handler.py                      # Strands Agent（Python、Runtime にデプロイ）
 │   └── requirements.txt
 ├── scripts/
-│   ├── deploy.sh                       # Full deployment (uv build + CDK)
-│   ├── seed-data.ts                    # Seed Cognito test users
-│   ├── test-agent-direct.ts            # Direct AgentCore Runtime invocation test
-│   ├── test-security-controls.sh       # End-to-end security validation
-│   └── cleanup.sh                      # Tear down stack
+│   ├── deploy.sh / deploy.ps1          # フルデプロイ（uv build + CDK）— bash / PowerShell
+│   ├── seed-data.ts                    # Cognito テストユーザーのシード
+│   ├── test-agent-direct.ts            # AgentCore Runtime への直接呼び出しテスト
+│   ├── test-security-controls.sh / .ps1 # エンドツーエンドのセキュリティ検証 — bash / PowerShell
+│   └── cleanup.sh / cleanup.ps1        # スタックの破棄 — bash / PowerShell
 ├── test/
-│   └── remove-gateway-lambda.test.ts   # CDK assertion tests
+│   └── remove-gateway-lambda.test.ts   # CDK アサーションテスト
 ├── package.json
 ├── tsconfig.json
 ├── cdk.json
@@ -113,39 +134,51 @@ agentcore-runtime-security-sample/
 └── CODE_OF_CONDUCT.md
 ```
 
-## Prerequisites
+## 前提条件
 
-- AWS Account with permissions to create VPC, Lambda, API Gateway, Cognito, DynamoDB, CloudWatch, and Bedrock AgentCore resources
-- Node.js 20+
+- VPC、Lambda、API Gateway、Cognito、DynamoDB、CloudWatch、Bedrock AgentCore の各リソースを作成する権限を持つ AWS アカウント
+- Node.js 20 以上
 - AWS CDK CLI: `npm install -g aws-cdk`
-- AWS credentials configured (via `aws configure`, environment variables, or SSO)
+- 設定済みの AWS 認証情報（`aws configure`、環境変数、または SSO 経由）
 
-## Quick Start
+## クイックスタート
 
-### 1. Install dependencies
+### 1. 依存関係のインストール
 
 ```bash
 cd agentcore-runtime-security-sample
 npm install
 ```
 
-### 2. Deploy the stack
+### 2. スタックのデプロイ
+
+macOS / Linux:
 
 ```bash
 chmod +x scripts/deploy.sh
 ./scripts/deploy.sh
 ```
 
-The deploy script will:
+Windows（PowerShell）:
 
-- Install dependencies
-- Bootstrap CDK (if needed)
-- Deploy the `AgentCoreSecurityStack`
-- Print all stack outputs
+```powershell
+pwsh ./scripts/deploy.ps1
+# Windows PowerShell 5.1 の場合:
+# powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1
+```
 
-### 3. Export stack outputs
+デプロイスクリプトは以下を実行します。
 
-After deployment, export the outputs printed by the deploy script:
+- 依存関係のインストール
+- CDK のブートストラップ（必要な場合）
+- `AgentCoreSecurityStack` のデプロイ
+- すべてのスタック出力の表示
+
+### 3. スタック出力のエクスポート
+
+デプロイ後、デプロイスクリプトが表示した出力をエクスポートします。
+
+macOS / Linux:
 
 ```bash
 export API_URL="<ApiUrl from output>"
@@ -156,28 +189,39 @@ export AWS_REGION="<Region from output>"
 export VPC_ID="<VpcId from output>"
 ```
 
-### 4. Seed test data
+Windows（PowerShell）:
 
-Creates two Cognito test users and writes a pair of UUIDs for the test script to reuse.
-No DynamoDB writes — the authorizer does not need a server-side session-binding table:
+```powershell
+$env:API_URL = "<ApiUrl from output>"
+$env:USER_POOL_ID = "<UserPoolId from output>"
+$env:USER_POOL_CLIENT_ID = "<UserPoolClientId from output>"
+$env:THROTTLE_TABLE_NAME = "<ThrottleTableName from output>"
+$env:AWS_REGION = "<Region from output>"
+$env:VPC_ID = "<VpcId from output>"
+```
+
+### 4. テストデータのシード
+
+2 つの Cognito テストユーザーを作成し、テストスクリプトが再利用するための UUID のペアを書き込みます。
+DynamoDB への書き込みはありません。Authorizer はサーバーサイドのセッションバインディングテーブルを必要としません。
 
 ```bash
 npx ts-node scripts/seed-data.ts
 ```
 
-This creates:
+これにより以下が作成されます。
 
-The generated passwords and UUIDs are written to `scripts/seed-output.json` (gitignored)
-for use by the test script and manual curl commands.
+生成されたパスワードと UUID は `scripts/seed-output.json`（gitignore 対象）に書き込まれ、
+テストスクリプトや手動の curl コマンドで使用されます。
 
-#### Alternative: create test users manually via the AWS Console
+#### 代替手段: AWS コンソールで手動でテストユーザーを作成する
 
-1. Open the **Amazon Cognito** console → **User pools** → select the pool created by the stack.
-2. Click **Create user**.
-3. Enter an email address (e.g. `user1@test.com`), check **Mark email as verified**, and set a temporary password.
-4. After the user is created, select the user → **Actions** → **Set password** → enter a permanent password and check **Set as permanent**.
-5. Repeat for a second user (e.g. `user2@test.com`).
-6. For the test script and curl commands, create a `scripts/seed-output.json` file manually:
+1. **Amazon Cognito** コンソール → **ユーザープール** を開き、スタックが作成したプールを選択します。
+2. **ユーザーを作成** をクリックします。
+3. メールアドレス（例: `user1@test.com`）を入力し、**メールアドレスを検証済みとしてマーク** にチェックを入れ、仮パスワードを設定します。
+4. ユーザー作成後、対象ユーザーを選択 → **アクション** → **パスワードを設定** → 恒久的なパスワードを入力し、**恒久的に設定** にチェックを入れます。
+5. 2 人目のユーザー（例: `user2@test.com`）でも繰り返します。
+6. テストスクリプトと curl コマンド用に、`scripts/seed-output.json` ファイルを手動で作成します。
 
 ```json
 {
@@ -190,74 +234,82 @@ for use by the test script and manual curl commands.
 }
 ```
 
-You can generate UUIDs with: `python3 -c "import uuid; print(uuid.uuid4())"`
+UUID は次のコマンドで生成できます: `python3 -c "import uuid; print(uuid.uuid4())"`
 
-### 5. Run security tests
+### 5. セキュリティテストの実行
+
+macOS / Linux:
 
 ```bash
 chmod +x scripts/test-security-controls.sh
 ./scripts/test-security-controls.sh
 ```
 
-## Testing
+Windows（PowerShell）:
 
-### End-to-End Security Tests
+```powershell
+pwsh ./scripts/test-security-controls.ps1
+```
 
-The `scripts/test-security-controls.sh` script validates the security controls against the deployed stack:
+## テスト
 
-| Test                   | What it does                               | Expected result                         |
+### エンドツーエンドのセキュリティテスト
+
+`scripts/test-security-controls.sh` スクリプトは、デプロイ済みのスタックに対してセキュリティコントロールを検証します。
+
+| テスト                 | 内容                                       | 期待される結果                          |
 | ---------------------- | ------------------------------------------ | --------------------------------------- |
-| Outbound Security      | Checks VPC has no IGW and no NAT           | 0 gateways found                        |
-| Runtime Direct Access  | Sends request without Authorization header | 401 (blocked at API Gateway)            |
-| Invalid Session Format | Sends a non-UUID `X-Session-Id`            | 403 (authorizer denies)                 |
-| Session Isolation      | Sends User2's JWT with User1's UUID        | 200 (allowed — composite hash isolates) |
+| アウトバウンドセキュリティ | VPC に IGW と NAT がないことを確認          | ゲートウェイ 0 個                       |
+| Runtime 直接アクセス   | Authorization ヘッダーなしでリクエスト送信 | 401（API Gateway でブロック）           |
+| 無効なセッション形式   | UUID でない `X-Session-Id` を送信          | 403（Authorizer が拒否）                |
+| セッション分離         | User1 の UUID で User2 の JWT を送信        | 200（許可 — 合成ハッシュが分離）        |
 
-Required environment variables:
+必要な環境変数:
 
 ```bash
 API_URL, USER_POOL_ID, USER_POOL_CLIENT_ID, AWS_REGION, VPC_ID
 ```
 
-### Unit Tests (CDK Assertions)
+### ユニットテスト（CDK アサーション）
 
-Run the CDK assertion tests locally (no deployment needed):
+CDK アサーションテストをローカルで実行します（デプロイ不要）。
 
 ```bash
 npm test
 ```
 
-These tests verify:
+これらのテストは以下を検証します。
 
-- Proxy Lambda has no DynamoDB dependency (no `THROTTLE_TABLE_NAME` env var)
-- Proxy Lambda source code has no session validation logic
-- Authorizer source has no `SessionRecord` / binding lookup
-- Lambda Authorizer exists with correct runtime and environment variables
-- REQUEST-type authorizer is attached to the API
-- VPC has no IGW, no NAT
-- VPC endpoints exist (DynamoDB, CloudWatch, Lambda, Bedrock AgentCore)
-- CloudWatch `INVALID_JWT` metric filter and alarm exist
-- Cognito, DynamoDB throttle table, and all stack outputs are present
+- Proxy Lambda に DynamoDB 依存がないこと（`THROTTLE_TABLE_NAME` 環境変数がない）
+- Proxy Lambda のソースコードにセッション検証ロジックがないこと
+- Authorizer のソースに `SessionRecord` / バインディングのルックアップがないこと
+- Lambda Authorizer が正しいランタイムと環境変数で存在すること
+- REQUEST タイプの Authorizer が API にアタッチされていること
+- VPC に IGW も NAT もないこと
+- VPC エンドポイントが存在すること（DynamoDB、CloudWatch、Lambda、Bedrock AgentCore）
+- CloudWatch の `INVALID_JWT` メトリクスフィルターとアラームが存在すること
+- Cognito、DynamoDB スロットルテーブル、すべてのスタック出力が存在すること
 
-### Manual Testing with curl
+### curl による手動テスト
 
-Read the UUIDs generated by the seed script (any UUID v4 works; these are only for convenience):
+シードスクリプトが生成した UUID を読み込みます（任意の UUID v4 が利用可能です。これらは利便性のためだけのものです）。
 
 ```bash
 SESSION_USER1=$(jq -r '.user1SessionId' scripts/seed-output.json)
 SESSION_USER2=$(jq -r '.user2SessionId' scripts/seed-output.json)
 ```
 
-Read the generated passwords (created by the seed script):
+生成されたパスワード（シードスクリプトで作成）を読み込みます。
 
 ```bash
 PASSWORD_USER1=$(jq -r '.user1Password' scripts/seed-output.json)
 PASSWORD_USER2=$(jq -r '.user2Password' scripts/seed-output.json)
 ```
 
-Authenticate and invoke the agent:
+認証してエージェントを呼び出します。
 
 ```bash
-# Get a JWT
+# JWT を取得
 JWT=$(aws cognito-idp initiate-auth \
   --region $AWS_REGION \
   --client-id $USER_POOL_CLIENT_ID \
@@ -266,7 +318,7 @@ JWT=$(aws cognito-idp initiate-auth \
   --query 'AuthenticationResult.IdToken' \
   --output text)
 
-# Invoke the agent (any valid UUID v4 works)
+# エージェントを呼び出す（任意の有効な UUID v4 が利用可能）
 curl -X POST "${API_URL}invoke" \
   -H "Authorization: Bearer $JWT" \
   -H "X-Session-Id: $SESSION_USER1" \
@@ -274,12 +326,12 @@ curl -X POST "${API_URL}invoke" \
   -d '{"prompt": "Hello, what can you do?"}'
 ```
 
-Test session isolation (different users with the same UUID land on different AgentCore sessions):
+セッション分離のテスト（同じ UUID を使う異なるユーザーが、異なる AgentCore セッションに割り当てられる）。
 
 ```bash
-# User1 with UUID X → AgentCore session sha256(X:user1-sub)
-# User2 reusing UUID X → AgentCore session sha256(X:user2-sub)
-# Both calls succeed, and they never share state.
+# UUID X を使う User1 → AgentCore セッション sha256(X:user1-sub)
+# UUID X を再利用する User2 → AgentCore セッション sha256(X:user2-sub)
+# 両方の呼び出しが成功し、状態を共有することはない。
 curl -X POST "${API_URL}invoke" \
   -H "Authorization: Bearer $JWT_USER2" \
   -H "X-Session-Id: $SESSION_USER1" \
@@ -287,62 +339,70 @@ curl -X POST "${API_URL}invoke" \
   -d '{"prompt": "Different user, different session"}'
 ```
 
-## Resources Deployed
+## デプロイされるリソース
 
-| Resource                                                        | Purpose                                                                            |
+| リソース                                                       | 目的                                                                               |
 | --------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| VPC (private subnets only)                                      | Network isolation, no internet egress                                              |
-| VPC Endpoints (DynamoDB, CloudWatch, Lambda, Bedrock AgentCore) | Private connectivity to AWS services                                               |
-| Cognito User Pool + Client                                      | JWT-based authentication                                                           |
-| DynamoDB Throttle Table                                         | Per-user session counters and per-session invocation counters (no session binding) |
-| Lambda Authorizer                                               | JWT validation + composite session hashing + throttling                            |
-| Proxy Lambda (in VPC)                                           | Thin pass-through to AgentCore Runtime                                             |
-| REST API Gateway                                                | Single entry point with custom authorizer                                          |
-| AgentCore Runtime + Strands Agent                               | AI agent hosted on Bedrock AgentCore                                               |
-| CloudWatch Log Groups                                           | Structured audit logging                                                           |
-| CloudWatch Metric Filter                                        | INVALID_JWT detection                                                              |
-| CloudWatch Alarm                                                | Alert on high invalid-JWT rates                                                    |
+| VPC（プライベートサブネットのみ）                              | ネットワーク分離、インターネット egress なし                                       |
+| VPC エンドポイント（DynamoDB、CloudWatch、Lambda、Bedrock AgentCore） | AWS サービスへのプライベート接続                                                   |
+| Cognito ユーザープール + クライアント                          | JWT ベースの認証                                                                   |
+| DynamoDB スロットルテーブル                                    | ユーザーごとのセッションカウンターとセッションごとの呼び出しカウンター（セッションバインディングなし） |
+| Lambda Authorizer                                              | JWT 検証 + 合成セッションハッシュ + スロットリング                                 |
+| Proxy Lambda（VPC 内）                                         | AgentCore Runtime への薄いパススルー                                               |
+| REST API Gateway                                               | カスタム Authorizer を備えた単一のエントリポイント                                 |
+| AgentCore Runtime + Strands Agent                              | Bedrock AgentCore 上でホストされる AI エージェント                                 |
+| CloudWatch ロググループ                                        | 構造化された監査ログ                                                               |
+| CloudWatch メトリクスフィルター                                | INVALID_JWT の検出                                                                 |
+| CloudWatch アラーム                                            | 無効な JWT の高頻度発生時のアラート                                                |
 
-## Cleanup
+## クリーンアップ
+
+macOS / Linux:
 
 ```bash
 chmod +x scripts/cleanup.sh
 ./scripts/cleanup.sh
 ```
 
-This runs `cdk destroy --force` to remove all provisioned resources.
+Windows（PowerShell）:
 
-## Customization
+```powershell
+pwsh ./scripts/cleanup.ps1
+```
 
-- **VPC CIDR**: Pass `vpcCidr` in stack props or CDK context (`-c vpcCidr=10.1.0.0/16`)
-- **Agent code**: Replace `agent/handler.py` with your own Strands Agents agent
-- **Throttle limits**: Adjust the `MAX_SESSIONS_PER_USER`, `MAX_INVOCATIONS_PER_SESSION`, and `SESSION_TTL_HOURS` environment variables on the authorizer Lambda
-- **Monitoring**: Add SNS topics to the CloudWatch alarms for notifications
-- **Authorizer caching**: Enable API Gateway authorizer result caching (TTL) for production workloads
+これは `cdk destroy --force` を実行し、プロビジョニングされたすべてのリソースを削除します。
 
-## Key Design Decisions
+## カスタマイズ
 
-- **Proxy Lambda instead of direct API Gateway → AgentCore integration**: API Gateway REST API doesn't support direct AWS service integration with Bedrock Agent Runtime (not in the supported services list, and AgentCore uses streaming responses). The Proxy Lambda is a thin pass-through that only invokes AgentCore Runtime, no session validation, no DynamoDB dependency. All security checks are handled by the Lambda Authorizer.
+- **VPC CIDR**: スタックの props または CDK コンテキストで `vpcCidr` を渡します（`-c vpcCidr=10.1.0.0/16`）
+- **エージェントコード**: `agent/handler.py` を独自の Strands Agents エージェントに置き換えます
+- **スロットル制限**: Authorizer Lambda の `MAX_SESSIONS_PER_USER`、`MAX_INVOCATIONS_PER_SESSION`、`SESSION_TTL_HOURS` 環境変数を調整します
+- **モニタリング**: 通知のために CloudWatch アラームに SNS トピックを追加します
+- **Authorizer キャッシュ**: 本番ワークロード向けに API Gateway の Authorizer 結果キャッシュ（TTL）を有効にします
 
-- **Lambda Authorizer runs outside VPC**: The Authorizer needs to reach Cognito's JWKS endpoint to validate JWT signatures. Running it outside the VPC avoids the need for a Cognito VPC endpoint. DynamoDB access works via the public endpoint.
+## 主要な設計上の決定
 
-- **Proxy Lambda runs inside VPC**: The Proxy Lambda runs in private subnets with no internet egress, ensuring it can only reach AgentCore Runtime through the VPC endpoint. The VPC endpoint policy restricts access to only the Proxy Lambda's execution role.
+- **直接の API Gateway → AgentCore 統合ではなく Proxy Lambda を採用**: API Gateway REST API は、Bedrock Agent Runtime との直接的な AWS サービス統合をサポートしていません（サポート対象サービスのリストに含まれておらず、AgentCore はストリーミングレスポンスを使用します）。Proxy Lambda は AgentCore Runtime を呼び出すだけの薄いパススルーであり、セッション検証も DynamoDB 依存もありません。すべてのセキュリティチェックは Lambda Authorizer が担当します。
 
-## Recommendations
+- **Lambda Authorizer は VPC 外で実行**: Authorizer は JWT 署名を検証するために Cognito の JWKS エンドポイントに到達する必要があります。VPC 外で実行することで、Cognito の VPC エンドポイントが不要になります。DynamoDB へのアクセスはパブリックエンドポイント経由で機能します。
 
-The controls shipped in this stack stop a JWT-authenticated user from reaching AgentCore on a path they are not entitled to, and they prevent any other principal in the account from invoking the Runtime via the VPC endpoint. Two additional layers are worth adding for a production deployment.
+- **Proxy Lambda は VPC 内で実行**: Proxy Lambda はインターネット egress のないプライベートサブネットで実行され、VPC エンドポイントを介してのみ AgentCore Runtime に到達できることを保証します。VPC エンドポイントポリシーは、アクセスを Proxy Lambda の実行ロールのみに制限します。
 
-### 1. AWS WAF in front of API Gateway
+## 推奨事項
 
-Associate an AWS WAF Web ACL with the REST API stage to inspect requests _before_ they reach the Lambda Authorizer. Recommended rule set:
+このスタックに付属するコントロールは、JWT で認証されたユーザーが権限を持たない経路で AgentCore に到達するのを阻止し、アカウント内の他のプリンシパルが VPC エンドポイント経由で Runtime を呼び出すのを防ぎます。本番デプロイでは、さらに 2 つの層を追加する価値があります。
 
-- **AWSManagedRulesCommonRuleSet** — generic OWASP protections (XSS, LFI, RFI, bad bots).
-- **AWSManagedRulesSQLiRuleSet** — SQL injection signatures on the body, query string, and headers. The agent prompt body is untrusted free-form text, so this is the rule set that directly addresses the "user prompt carrying injection payloads" threat model.
-- **AWSManagedRulesKnownBadInputsRuleSet** — blocks known exploit patterns in headers/body.
-- **Rate-based rule** — a per-source-IP limit (e.g. 2,000 req / 5 min) as a first-line brake before the DynamoDB throttle counters.
-- **Custom rules** — size constraints on the request body and a string-match block list on `X-Session-Id` values that fail UUID v4 shape (cheaper than reaching the authorizer).
+### 1. API Gateway の前段への AWS WAF
 
-CDK sketch:
+REST API ステージに AWS WAF Web ACL を関連付け、リクエストが Lambda Authorizer に到達する _前に_ 検査します。推奨ルールセット:
+
+- **AWSManagedRulesCommonRuleSet** — 一般的な OWASP 保護（XSS、LFI、RFI、悪質なボット）。
+- **AWSManagedRulesSQLiRuleSet** — ボディ、クエリ文字列、ヘッダーに対する SQL インジェクションのシグネチャ。エージェントのプロンプトボディは信頼できない自由形式テキストであるため、「インジェクションペイロードを運ぶユーザープロンプト」という脅威モデルに直接対処するルールセットです。
+- **AWSManagedRulesKnownBadInputsRuleSet** — ヘッダー／ボディ内の既知のエクスプロイトパターンをブロックします。
+- **レートベースルール** — DynamoDB のスロットルカウンターの手前の第一のブレーキとして、送信元 IP ごとの制限（例: 2,000 リクエスト / 5 分）。
+- **カスタムルール** — リクエストボディのサイズ制約、および UUID v4 の形状に合致しない `X-Session-Id` 値に対する文字列一致のブロックリスト（Authorizer に到達するより安価）。
+
+CDK のスケッチ:
 
 ```typescript
 const webAcl = new wafv2.CfnWebACL(this, "ApiWebAcl", {
@@ -411,13 +471,13 @@ new wafv2.CfnWebACLAssociation(this, "ApiWebAclAssoc", {
 });
 ```
 
-### 2. Resource-based policy on the AgentCore Runtime
+### 2. AgentCore Runtime へのリソースベースポリシー
 
-Without a resource-based policy, the only boundary around AgentCore Runtime is the VPC endpoint policy — if another principal in the account somehow gained `bedrock-agentcore:InvokeAgentRuntime` and a different network path, they could reach the Runtime. Attaching a resource-based policy directly to the Runtime closes that hole: the Runtime itself rejects any request that did not arrive through this VPC endpoint.
+リソースベースポリシーがない場合、AgentCore Runtime の唯一の境界は VPC エンドポイントポリシーだけになります。もしアカウント内の別のプリンシパルが何らかの形で `bedrock-agentcore:InvokeAgentRuntime` 権限と別のネットワーク経路を得た場合、Runtime に到達できてしまいます。リソースベースポリシーを Runtime に直接アタッチすることで、その穴を塞ぎます。Runtime 自体が、この VPC エンドポイントを経由しなかったリクエストをすべて拒否します。
 
-This stack **applies the policy automatically** via a CDK `AwsCustomResource` (the alpha `Runtime` construct does not yet expose a resource-policy property). At deploy time, the custom resource calls `bedrock-agentcore-control:PutResourcePolicy` against both the Runtime ARN and its `DEFAULT` endpoint ARN; on stack deletion it calls `DeleteResourcePolicy`. See `lib/agentcore-security-stack.ts` (search for `RuntimeResourcePolicy`).
+このスタックは、CDK の `AwsCustomResource` を介して**ポリシーを自動的に適用**します（アルファ版の `Runtime` コンストラクトは、まだリソースポリシーのプロパティを公開していません）。デプロイ時に、カスタムリソースは Runtime ARN とその `DEFAULT` エンドポイント ARN の両方に対して `bedrock-agentcore-control:PutResourcePolicy` を呼び出します。スタック削除時には `DeleteResourcePolicy` を呼び出します。`lib/agentcore-security-stack.ts`（`RuntimeResourcePolicy` で検索）を参照してください。
 
-Policy (deny-only guardrail — same-account callers are already granted via identity policy, so we only need to reject traffic that did not come through the VPC endpoint):
+ポリシー（deny のみのガードレール。同一アカウントの呼び出し元はすでにアイデンティティポリシーで許可されているため、VPC エンドポイントを経由しなかったトラフィックを拒否するだけでよい）:
 
 ```json
 {
@@ -438,22 +498,22 @@ Policy (deny-only guardrail — same-account callers are already granted via ide
 }
 ```
 
-Notes:
+注意点:
 
-- No explicit Allow is needed for same-account principals — the Proxy Lambda role's identity policy already grants `bedrock-agentcore:InvokeAgentRuntime`. Resource-policy Allows are only required for cross-account access. The Deny above is pure perimeter enforcement: "reject anything not coming through this VPCE, regardless of caller identity."
-- Because AgentCore Runtime authorization is evaluated at both the runtime and the endpoint, the same policy is attached to the runtime **and** to its `DEFAULT` endpoint (`arn:…:runtime/<ID>/runtime-endpoint/DEFAULT`). Without both, the request is denied.
-- The `Resource` field must match the ARN of the resource the policy is attached to — wildcards are rejected by the service.
-- `aws:SourceVpce` is the condition key that constrains invocations to traffic arriving through the specific interface endpoint created by this stack. Combined with the existing endpoint _policy_ (which gates who can use the endpoint), this gives two independent gates: "who can reach the endpoint" and "what the Runtime accepts."
-- `aws:ViaAWSService: false` preserves the normal escape hatch for AWS-internal service-to-service calls.
+- 同一アカウントのプリンシパルには明示的な Allow は不要です。Proxy Lambda ロールのアイデンティティポリシーがすでに `bedrock-agentcore:InvokeAgentRuntime` を許可しています。リソースポリシーの Allow が必要になるのはクロスアカウントアクセスの場合のみです。上記の Deny は純粋に境界を強制するものです。「呼び出し元のアイデンティティに関わらず、この VPCE を経由しないものはすべて拒否する」というものです。
+- AgentCore Runtime の認可は Runtime とエンドポイントの両方で評価されるため、同じポリシーが Runtime **と**その `DEFAULT` エンドポイント（`arn:…:runtime/<ID>/runtime-endpoint/DEFAULT`）の両方にアタッチされます。両方がないと、リクエストは拒否されます。
+- `Resource` フィールドは、ポリシーがアタッチされているリソースの ARN と一致しなければなりません。ワイルドカードはサービスによって拒否されます。
+- `aws:SourceVpce` は、呼び出しをこのスタックが作成した特定のインターフェースエンドポイント経由のトラフィックに限定する条件キーです。既存のエンドポイント _ポリシー_（誰がエンドポイントを利用できるかをゲートする）と組み合わせることで、「誰がエンドポイントに到達できるか」と「Runtime が何を受け入れるか」という 2 つの独立したゲートが得られます。
+- `aws:ViaAWSService: false` は、AWS 内部のサービス間呼び出しのための通常の例外（エスケープハッチ）を保持します。
 
-> **Note — `scripts/test-agent-direct.ts` will fail once this policy is in place.** That script invokes AgentCore Runtime directly from your local AWS credentials over the public internet. With the resource policy attached, the call does not come through the VPC endpoint, so the Runtime rejects it with `AccessDeniedException`. **This is expected behavior** — it's exactly the property the policy is meant to provide. The only valid path to the Runtime is now: **API Gateway → Lambda Authorizer → Proxy Lambda (in VPC) → Bedrock AgentCore VPC endpoint → AgentCore Runtime.**
+> **注意 — このポリシーが適用されると `scripts/test-agent-direct.ts` は失敗します。** そのスクリプトは、ローカルの AWS 認証情報を使ってパブリックインターネット経由で AgentCore Runtime を直接呼び出します。リソースポリシーがアタッチされていると、その呼び出しは VPC エンドポイントを経由しないため、Runtime は `AccessDeniedException` で拒否します。**これは期待される動作です** — まさにこのポリシーが提供しようとしている特性そのものです。Runtime への唯一の有効な経路は、いまや次のとおりです: **API Gateway → Lambda Authorizer → Proxy Lambda（VPC 内）→ Bedrock AgentCore VPC エンドポイント → AgentCore Runtime。**
 
-With both layers added, the full defense-in-depth chain becomes: **WAF → API Gateway → Lambda Authorizer (JWT + composite hash + throttling) → Proxy Lambda → VPC endpoint policy → Runtime resource policy (source-VPCE) → AgentCore Runtime**.
+両方の層を追加すると、完全な多層防御チェーンは次のようになります: **WAF → API Gateway → Lambda Authorizer（JWT + 合成ハッシュ + スロットリング）→ Proxy Lambda → VPC エンドポイントポリシー → Runtime リソースポリシー（source-VPCE）→ AgentCore Runtime**。
 
-## Contributors
+## コントリビューター
 
 Meriem Smache, Christian Kamwangala, Lior Perez, Charline Boulie
 
-## License
+## ライセンス
 
-This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
+このライブラリは MIT-0 ライセンスの下でライセンスされています。[LICENSE](LICENSE) ファイルを参照してください。

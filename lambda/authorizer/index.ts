@@ -24,6 +24,7 @@ import type {
   AuthorizerResponse,
   JWTClaims,
 } from '../shared/types';
+import { jstDateString, jstWeekStartString } from '../shared/period';
 
 // ---------------------------------------------------------------------------
 // Clients (initialized once per cold start)
@@ -34,6 +35,8 @@ const COGNITO_ISSUER = process.env.COGNITO_ISSUER ?? '';
 const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS_PER_USER ?? '5', 10);
 const MAX_INVOCATIONS = parseInt(process.env.MAX_INVOCATIONS_PER_SESSION ?? '100', 10);
 const SESSION_TTL_SECONDS = parseInt(process.env.SESSION_TTL_HOURS ?? '24', 10) * 3600;
+const MAX_DAILY_TOKENS = parseInt(process.env.MAX_DAILY_TOKENS_PER_USER ?? '100000', 10);
+const MAX_WEEKLY_TOKENS = parseInt(process.env.MAX_WEEKLY_TOKENS_PER_USER ?? '500000', 10);
 
 const ddbClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -223,7 +226,55 @@ export async function handler(
       .update(`${sessionId}:${claims.sub}`)
       .digest('hex');
 
-    // Step 5: Throttling — per-user session limit + per-session invocation limit.
+    // Step 5a: Token budgets — block before invocation if the accumulated tokens
+    // already exceed the daily OR the weekly cap. Both buckets are keyed by JST
+    // (UTC+9): the daily bucket rolls over at JST 00:00 and the weekly bucket at
+    // JST 00:00 on Monday. The daily cap stops a single-day burst; the weekly cap
+    // is the realistic ceiling for users who only work on weekdays. Token
+    // accounting itself is updated by the Proxy Lambda after each AgentCore call
+    // completes (see lambda/gateway).
+    const today = jstDateString();
+    const weekStart = jstWeekStartString();
+    const dailyTokenKey = `DAILY_TOKENS#${claims.sub}#${today}`;
+    const weeklyTokenKey = `WEEKLY_TOKENS#${claims.sub}#${weekStart}`;
+    const [dailyTokenRecord, weeklyTokenRecord] = await Promise.all([
+      ddbClient.send(new GetCommand({
+        TableName: THROTTLE_TABLE_NAME,
+        Key: { pk: dailyTokenKey },
+      })),
+      ddbClient.send(new GetCommand({
+        TableName: THROTTLE_TABLE_NAME,
+        Key: { pk: weeklyTokenKey },
+      })),
+    ]);
+    const usedDailyTokens = (dailyTokenRecord.Item?.totalTokens as number | undefined) ?? 0;
+    const usedWeeklyTokens = (weeklyTokenRecord.Item?.totalTokens as number | undefined) ?? 0;
+    if (usedDailyTokens >= MAX_DAILY_TOKENS) {
+      logAuthorization({
+        userId: claims.sub,
+        sessionId,
+        decision: 'Deny',
+        reason: 'DAILY_TOKEN_LIMIT_EXCEEDED',
+        usedTokens: usedDailyTokens,
+        maxDailyTokens: MAX_DAILY_TOKENS,
+        timestamp: now,
+      });
+      return generatePolicy(claims.sub, 'Deny', methodArn);
+    }
+    if (usedWeeklyTokens >= MAX_WEEKLY_TOKENS) {
+      logAuthorization({
+        userId: claims.sub,
+        sessionId,
+        decision: 'Deny',
+        reason: 'WEEKLY_TOKEN_LIMIT_EXCEEDED',
+        usedTokens: usedWeeklyTokens,
+        maxWeeklyTokens: MAX_WEEKLY_TOKENS,
+        timestamp: now,
+      });
+      return generatePolicy(claims.sub, 'Deny', methodArn);
+    }
+
+    // Step 5b: Throttling — per-user session limit + per-session invocation limit.
     // Uses synthetic prefixed keys in the throttle table:
     //   INVOCATIONS#<compositeSessionId> — tracks invocation count per session
     //   USER#<sub>                       — tracks active session count per user

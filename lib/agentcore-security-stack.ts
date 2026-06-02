@@ -87,6 +87,40 @@ export class AgentCoreSecurityStack extends cdk.Stack {
       service: ec2.GatewayVpcEndpointAwsService.DYNAMODB,
     });
 
+    // DynamoDB is reached through a GATEWAY endpoint (route-table + managed prefix
+    // list), not an interface ENI, so the `lambdaSg → vpcEndpointSg` egress rule
+    // above does NOT cover it. With `allowAllOutbound: false`, the proxy Lambda's
+    // DynamoDB writes would have no permitted egress path and hang until timeout.
+    // Add an explicit egress rule to the DynamoDB managed prefix list. The prefix
+    // list ID is region-specific, so we resolve it at deploy time.
+    const dynamoPrefixList = new AwsCustomResource(this, 'DynamoDbPrefixListId', {
+      onUpdate: {
+        service: 'EC2',
+        action: 'describeManagedPrefixLists',
+        parameters: {
+          Filters: [{ Name: 'prefix-list-name', Values: [`com.amazonaws.${this.region}.dynamodb`] }],
+        },
+        physicalResourceId: PhysicalResourceId.of(`dynamodb-prefix-list-${this.region}`),
+      },
+      policy: AwsCustomResourcePolicy.fromSdkCalls({
+        resources: AwsCustomResourcePolicy.ANY_RESOURCE,
+      }),
+      installLatestAwsSdk: false,
+    });
+    const dynamoPrefixListId = dynamoPrefixList.getResponseField('PrefixLists.0.PrefixListId');
+
+    // ec2:DescribeManagedPrefixLists does not support resource-level permissions,
+    // so the lookup policy must use a wildcard resource.
+    NagSuppressions.addResourceSuppressions(dynamoPrefixList, [
+      { id: 'AwsSolutions-IAM5', reason: 'ec2:DescribeManagedPrefixLists does not support resource-level scoping; wildcard resource is required to resolve the DynamoDB gateway endpoint prefix list ID', appliesTo: ['Resource::*'] },
+    ], true);
+
+    lambdaSg.addEgressRule(
+      ec2.Peer.prefixList(dynamoPrefixListId),
+      ec2.Port.tcp(443),
+      'Allow Lambda to reach DynamoDB via its gateway endpoint prefix list',
+    );
+
     vpc.addInterfaceEndpoint('CloudWatchLogsEndpoint', {
       service: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
       securityGroups: [vpcEndpointSg],
@@ -156,6 +190,8 @@ export class AgentCoreSecurityStack extends cdk.Stack {
         MAX_SESSIONS_PER_USER: '5',
         MAX_INVOCATIONS_PER_SESSION: '100',
         SESSION_TTL_HOURS: '24',
+        MAX_DAILY_TOKENS_PER_USER: '100000',
+        MAX_WEEKLY_TOKENS_PER_USER: '500000',
       },
       bundling: { minify: true, sourceMap: true },
     });
@@ -244,18 +280,24 @@ export class AgentCoreSecurityStack extends cdk.Stack {
       entry: path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_22_X,
-      timeout: cdk.Duration.seconds(30),
+      // Match the API Gateway integration timeout (120s) so long agent streams
+      // are not cut short by the Lambda timeout before the API Gateway one.
+      timeout: cdk.Duration.seconds(120),
       memorySize: 256,
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       securityGroups: [lambdaSg],
       environment: {
         AGENT_RUNTIME_ARN: agentRuntime.agentRuntimeArn,
+        THROTTLE_TABLE_NAME: throttleTable.tableName,
+        DAILY_TOKEN_TTL_DAYS: '7',
+        WEEKLY_TOKEN_TTL_DAYS: '14',
       },
       bundling: { minify: true, sourceMap: true },
     });
 
     agentRuntime.grantInvoke(proxyFn);
+    throttleTable.grantReadWriteData(proxyFn);
 
     // =====================================================================
     // REST API GATEWAY

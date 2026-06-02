@@ -24,21 +24,29 @@ export interface JWTClaims {
 
 /**
  * DynamoDB Throttle table record. The table uses synthetic prefixed partition
- * keys to track two counters:
- *   - `USER#<sub>`                      → per-user active session count
- *   - `INVOCATIONS#<compositeSessionId>` → per-session invocation count
+ * keys to track four counter types:
+ *   - `USER#<sub>`                          → per-user active session count
+ *   - `INVOCATIONS#<compositeSessionId>`    → per-session invocation count
+ *   - `DAILY_TOKENS#<sub>#YYYY-MM-DD`       → per-user per-day token accumulation (JST day)
+ *   - `WEEKLY_TOKENS#<sub>#YYYY-MM-DD`      → per-user per-week token accumulation (JST week, keyed by Monday)
  *
  * The table is not used for session binding or ownership — that is enforced
  * cryptographically by the composite hash in the authorizer.
  */
 export interface ThrottleRecord {
-  /** Partition key — `USER#<sub>` or `INVOCATIONS#<compositeSessionId>` */
+  /** Partition key — `USER#<sub>`, `INVOCATIONS#<compositeSessionId>`, `DAILY_TOKENS#<sub>#<date>`, or `WEEKLY_TOKENS#<sub>#<weekStart>` */
   pk: string;
   /** Present on `USER#...` rows — active sessions this user has opened */
   sessionCount?: number;
   /** Present on `INVOCATIONS#...` rows — invocations made in this session */
   invocationCount?: number;
-  /** JWT `sub` that opened the session (stored on INVOCATIONS rows for audit) */
+  /** Present on token rows — cumulative input tokens for the bucket */
+  inputTokens?: number;
+  /** Present on token rows — cumulative output tokens for the bucket */
+  outputTokens?: number;
+  /** Present on token rows — cumulative total tokens (input + output) for the bucket */
+  totalTokens?: number;
+  /** JWT `sub` that opened the session (stored on INVOCATIONS / token rows for audit) */
   userId?: string;
   /** Unix epoch seconds — TTL attribute for automatic expiration */
   expiresAt: number;

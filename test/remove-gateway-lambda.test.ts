@@ -1,9 +1,21 @@
 /**
- * Tests for the throttle-only DynamoDB architecture:
- * - Gateway Lambda is a thin proxy (no DynamoDB, no session checks)
- * - Authorizer validates JWTs, derives composite session IDs, and applies throttling
- * - DynamoDB table is used only for per-user / per-session counters
+ * Tests for the throttle + token-cap DynamoDB architecture:
+ * - Authorizer validates JWTs, derives composite session IDs, applies session
+ *   throttling, and rejects requests that would exceed the daily token cap.
+ * - Gateway Lambda is a thin proxy that additionally writes per-user token
+ *   accumulation to DynamoDB after each AgentCore call (write-only; never
+ *   performs session lookups).
+ * - DynamoDB table holds per-user / per-session counters plus DAILY_TOKENS
+ *   accumulation rows.
  */
+
+// The Lambda runtime injects `awslambda` as a global at execution time; the
+// gateway module evaluates `awslambda.streamifyResponse(...)` at import time,
+// so the stub must be installed before any code that transitively requires
+// the gateway module.
+(globalThis as { awslambda?: unknown }).awslambda = {
+  streamifyResponse: (fn: unknown) => fn,
+};
 
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
@@ -11,7 +23,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AgentCoreSecurityStack } from '../lib/agentcore-security-stack';
 
-describe('Gateway Lambda should NOT have DynamoDB dependency', () => {
+describe('Gateway Lambda must remain a thin proxy (no session checks)', () => {
   let template: Template;
 
   beforeAll(() => {
@@ -22,7 +34,7 @@ describe('Gateway Lambda should NOT have DynamoDB dependency', () => {
     template = Template.fromStack(stack);
   });
 
-  test('Proxy Lambda should NOT have any throttle/session table env var', () => {
+  test('Proxy Lambda must NOT carry the legacy SESSIONS_TABLE_NAME env var', () => {
     const lambdas = template.findResources('AWS::Lambda::Function');
     const proxyKeys = Object.keys(lambdas).filter((key) =>
       key.toLowerCase().includes('proxyfn'),
@@ -32,19 +44,22 @@ describe('Gateway Lambda should NOT have DynamoDB dependency', () => {
     for (const key of proxyKeys) {
       const envVars = lambdas[key]?.Properties?.Environment?.Variables ?? {};
       expect(envVars).not.toHaveProperty('SESSIONS_TABLE_NAME');
-      expect(envVars).not.toHaveProperty('THROTTLE_TABLE_NAME');
+      // THROTTLE_TABLE_NAME is allowed — Proxy writes daily token usage.
+      expect(envVars).toHaveProperty('THROTTLE_TABLE_NAME');
     }
   });
 
-  test('Gateway Lambda source should NOT import DynamoDB clients', () => {
+  test('Gateway Lambda source must NOT perform DynamoDB read lookups', () => {
+    // Write-only (UpdateCommand) is permitted for token accounting.
+    // Reads (GetCommand) would imply session lookup logic — forbidden.
     const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
     const content = fs.readFileSync(gatewayFile, 'utf-8');
-    expect(content).not.toMatch(/DynamoDBClient/);
-    expect(content).not.toMatch(/DynamoDBDocumentClient/);
     expect(content).not.toMatch(/GetCommand/);
+    expect(content).not.toMatch(/QueryCommand/);
+    expect(content).not.toMatch(/ScanCommand/);
   });
 
-  test('Gateway Lambda source should NOT have session validation logic', () => {
+  test('Gateway Lambda source must NOT have session validation logic', () => {
     const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
     const content = fs.readFileSync(gatewayFile, 'utf-8');
     expect(content).not.toMatch(/SESSION_NOT_FOUND/);
@@ -157,5 +172,128 @@ describe('Preservation: Resources that must survive the refactor', () => {
     expect(content).toMatch(/export\s+interface\s+AuthorizerEvent/);
     expect(content).toMatch(/export\s+interface\s+AuthorizerResponse/);
     expect(content).toMatch(/export\s+interface\s+ThrottleRecord/);
+  });
+});
+
+describe('Daily token cap extension', () => {
+  let template: Template;
+
+  beforeAll(() => {
+    const app = new cdk.App();
+    const stack = new AgentCoreSecurityStack(app, 'TokenCapTestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    template = Template.fromStack(stack);
+  });
+
+  test('Authorizer exposes daily and weekly token cap env vars', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          MAX_DAILY_TOKENS_PER_USER: Match.anyValue(),
+          MAX_WEEKLY_TOKENS_PER_USER: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  test('Proxy Lambda exposes TTL env vars for daily and weekly token writes', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          AGENT_RUNTIME_ARN: Match.anyValue(),
+          THROTTLE_TABLE_NAME: Match.anyValue(),
+          DAILY_TOKEN_TTL_DAYS: Match.anyValue(),
+          WEEKLY_TOKEN_TTL_DAYS: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  test('Authorizer source checks DAILY_TOKENS and WEEKLY_TOKENS partition keys', () => {
+    const authFile = path.join(__dirname, '..', 'lambda', 'authorizer', 'index.ts');
+    const content = fs.readFileSync(authFile, 'utf-8');
+    expect(content).toMatch(/DAILY_TOKENS#/);
+    expect(content).toMatch(/DAILY_TOKEN_LIMIT_EXCEEDED/);
+    expect(content).toMatch(/WEEKLY_TOKENS#/);
+    expect(content).toMatch(/WEEKLY_TOKEN_LIMIT_EXCEEDED/);
+  });
+
+  test('Proxy source writes DAILY_TOKENS and WEEKLY_TOKENS rows via UpdateCommand ADD', () => {
+    const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
+    const content = fs.readFileSync(gatewayFile, 'utf-8');
+    expect(content).toMatch(/DAILY_TOKENS#/);
+    expect(content).toMatch(/WEEKLY_TOKENS#/);
+    expect(content).toMatch(/UpdateCommand/);
+    expect(content).toMatch(/extractTokenUsage/);
+  });
+
+  test('Agent handler emits _tokenUsage sentinel', () => {
+    const handlerFile = path.join(__dirname, '..', 'agent', 'handler.py');
+    const content = fs.readFileSync(handlerFile, 'utf-8');
+    expect(content).toMatch(/_tokenUsage/);
+    expect(content).toMatch(/inputTokens/);
+    expect(content).toMatch(/outputTokens/);
+  });
+});
+
+describe('extractTokenUsage parser', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { extractTokenUsage } = require('../lambda/gateway');
+
+  test('extracts the last _tokenUsage object from an SSE-style buffer', () => {
+    const buffer = [
+      'data: {"event": {"messageStart": {"role": "assistant"}}}',
+      'data: {"event": {"contentBlockDelta": {"delta": {"text": "Hi"}}}}',
+      'data: {"_tokenUsage": {"inputTokens": 42, "outputTokens": 17, "totalTokens": 59}}',
+    ].join('\n\n');
+    expect(extractTokenUsage(buffer)).toEqual({
+      inputTokens: 42,
+      outputTokens: 17,
+      totalTokens: 59,
+    });
+  });
+
+  test('returns null when sentinel is absent', () => {
+    expect(extractTokenUsage('data: {"event": {}}')).toBeNull();
+  });
+
+  test('falls back to inputTokens + outputTokens when totalTokens is missing', () => {
+    const buffer = 'data: {"_tokenUsage": {"inputTokens": 10, "outputTokens": 5}}';
+    expect(extractTokenUsage(buffer)).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+    });
+  });
+});
+
+describe('JST period helpers', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { jstDateString, jstWeekStartString } = require('../lambda/shared/period');
+
+  const at = (iso: string) => new Date(iso).getTime();
+
+  test('jstDateString rolls the day over at JST 00:00 (UTC 15:00)', () => {
+    // 2026-06-02T14:59:59Z is still 2026-06-02 23:59 JST.
+    expect(jstDateString(at('2026-06-02T14:59:59Z'))).toBe('2026-06-02');
+    // 2026-06-02T15:00:00Z is 2026-06-03 00:00 JST — next day.
+    expect(jstDateString(at('2026-06-02T15:00:00Z'))).toBe('2026-06-03');
+  });
+
+  test('jstWeekStartString returns the Monday of the current JST week', () => {
+    // 2026-06-02 is a Tuesday (JST) → week start Monday 2026-06-01.
+    expect(jstWeekStartString(at('2026-06-02T03:00:00Z'))).toBe('2026-06-01');
+    // 2026-06-07 is a Sunday (JST) → same week, still Monday 2026-06-01.
+    expect(jstWeekStartString(at('2026-06-07T03:00:00Z'))).toBe('2026-06-01');
+    // 2026-06-08 is the next Monday (JST) → new week start 2026-06-08.
+    expect(jstWeekStartString(at('2026-06-08T03:00:00Z'))).toBe('2026-06-08');
+  });
+
+  test('jstWeekStartString respects the JST Monday 00:00 boundary', () => {
+    // 2026-06-07T14:59:59Z is Sunday 23:59 JST → previous week (Mon 2026-06-01).
+    expect(jstWeekStartString(at('2026-06-07T14:59:59Z'))).toBe('2026-06-01');
+    // 2026-06-07T15:00:00Z is Monday 00:00 JST → new week (Mon 2026-06-08).
+    expect(jstWeekStartString(at('2026-06-07T15:00:00Z'))).toBe('2026-06-08');
   });
 });

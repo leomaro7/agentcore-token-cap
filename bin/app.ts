@@ -10,7 +10,7 @@ cdk.Aspects.of(app).add(new AwsSolutionsChecks({ verbose: true }));
 new AgentCoreSecurityStack(app, 'AgentCoreSecurityStack', {
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: process.env.CDK_DEFAULT_REGION ?? 'us-east-1',
+    region: process.env.CDK_DEFAULT_REGION ?? 'ap-northeast-1',
   },
   description: 'Defense-in-depth security for Amazon Bedrock AgentCore Runtime',
 });

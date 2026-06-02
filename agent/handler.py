@@ -60,20 +60,71 @@ def _get_agent():
     return _agent
 
 
+def _extract_usage(event):
+    """Return {'inputTokens': N, 'outputTokens': N} from a Strands stream event,
+    or None when the event does not carry Bedrock Converse usage metadata.
+
+    Strands surfaces Bedrock Converse Stream events under either the top-level
+    `metadata` key or nested under `event.metadata`, depending on framework
+    version. We probe both shapes.
+    """
+    if not isinstance(event, dict):
+        return None
+    candidates = []
+    if isinstance(event.get("metadata"), dict):
+        candidates.append(event["metadata"])
+    inner = event.get("event")
+    if isinstance(inner, dict) and isinstance(inner.get("metadata"), dict):
+        candidates.append(inner["metadata"])
+    for meta in candidates:
+        usage = meta.get("usage")
+        if isinstance(usage, dict):
+            return {
+                "inputTokens": int(usage.get("inputTokens", 0) or 0),
+                "outputTokens": int(usage.get("outputTokens", 0) or 0),
+            }
+    return None
+
+
 @app.entrypoint
 async def handler(event, context):
-    """AgentCore Runtime entry point with streaming support."""
+    """AgentCore Runtime entry point with streaming support.
+
+    After the agent finishes, emits a final `_tokenUsage` sentinel event so the
+    proxy Lambda can record per-user token consumption in DynamoDB. The
+    Authorizer reads that accumulation on the next request to enforce the
+    per-user daily and weekly token caps.
+    """
     logger.info("Handler invoked with event: %s", event)
+    input_tokens_total = 0
+    output_tokens_total = 0
     try:
         prompt = event.get("prompt", "Hello!")
         agent = _get_agent()
         agent_stream = agent.stream_async(prompt)
 
-        async for event in agent_stream:
-            yield event
+        async for ev in agent_stream:
+            usage = _extract_usage(ev)
+            if usage:
+                input_tokens_total += usage["inputTokens"]
+                output_tokens_total += usage["outputTokens"]
+            yield ev
     except Exception as e:
         logger.exception("Handler failed: %s", e)
         yield {"error": str(e)}
+    finally:
+        total_tokens = input_tokens_total + output_tokens_total
+        logger.info(
+            "Token usage — input=%s output=%s total=%s",
+            input_tokens_total, output_tokens_total, total_tokens,
+        )
+        yield {
+            "_tokenUsage": {
+                "inputTokens": input_tokens_total,
+                "outputTokens": output_tokens_total,
+                "totalTokens": total_tokens,
+            }
+        }
 
 
 if __name__ == "__main__":
