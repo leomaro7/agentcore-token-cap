@@ -6,10 +6,11 @@
  * response bytes as they arrive from AgentCore, reducing time-to-first-byte.
  *
  * After the stream completes, the proxy inspects the buffered payload for a
- * `_tokenUsage` sentinel emitted by the agent handler and writes the token
- * accumulation to DynamoDB in both a JST daily and a JST weekly bucket. The
- * Authorizer reads these accumulations on the next request to enforce the
- * per-user daily and weekly token caps.
+ * `_tokenUsage` sentinel emitted by the agent handler, converts the tokens into
+ * a cost using a per-model price table, and writes both the tokens (for audit)
+ * and the cost (micro-USD) to DynamoDB in a JST daily and a JST weekly bucket.
+ * The Authorizer reads these on the next request to enforce the per-user daily
+ * and weekly cost budgets.
  */
 
 import {
@@ -40,6 +41,52 @@ interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Model id emitted by the agent; used to look up the per-token price. */
+  model?: string;
+}
+
+// Per-model on-demand price in USD per 1,000,000 tokens.
+// NOTE: these are seed defaults — verify against current Amazon Bedrock pricing
+// and override via the MODEL_PRICING env var (JSON) without changing code.
+interface ModelPrice {
+  inputPerMTokUsd: number;
+  outputPerMTokUsd: number;
+}
+
+// Amazon Bedrock on-demand pricing for the `global.` (cross-region) inference
+// profile, ap-northeast-1, verified via the AWS Price List API (2026-05 rates):
+// input $0.00036/1K = $0.36/1M, output $0.00301/1K = $3.01/1M.
+const DEFAULT_MODEL_PRICING: Record<string, ModelPrice> = {
+  'global.amazon.nova-2-lite-v1:0': { inputPerMTokUsd: 0.36, outputPerMTokUsd: 3.01 },
+};
+
+function loadPricing(): Record<string, ModelPrice> {
+  const raw = process.env.MODEL_PRICING;
+  if (!raw) return DEFAULT_MODEL_PRICING;
+  try {
+    return JSON.parse(raw) as Record<string, ModelPrice>;
+  } catch {
+    console.log(JSON.stringify({
+      level: 'error',
+      reason: 'MODEL_PRICING_PARSE_FAILED',
+      timestamp: new Date().toISOString(),
+    }));
+    return DEFAULT_MODEL_PRICING;
+  }
+}
+
+const MODEL_PRICING = loadPricing();
+
+// Converts token usage into integer micro-USD (1e-6 USD) for its model.
+// Since price is USD per 1,000,000 tokens, cost_microUsd = tokens * pricePerMTok.
+// Returns null when the model has no price entry (caller logs a warning).
+function costMicroUsd(usage: TokenUsage): number | null {
+  const price = usage.model ? MODEL_PRICING[usage.model] : undefined;
+  if (!price) return null;
+  return Math.round(
+    usage.inputTokens * price.inputPerMTokUsd +
+    usage.outputTokens * price.outputPerMTokUsd,
+  );
 }
 
 // Extracts the last `_tokenUsage` JSON object emitted by the agent handler.
@@ -60,19 +107,22 @@ export function extractTokenUsage(buffer: string): TokenUsage | null {
     const outputTokens = Number(parsed.outputTokens ?? 0);
     const totalTokens = Number(parsed.totalTokens ?? inputTokens + outputTokens);
     if (!Number.isFinite(inputTokens) || !Number.isFinite(outputTokens)) return null;
-    return { inputTokens, outputTokens, totalTokens };
+    const model = typeof parsed.model === 'string' ? parsed.model : undefined;
+    return { inputTokens, outputTokens, totalTokens, model };
   } catch {
     return null;
   }
 }
 
-// Atomically adds the token usage onto one bucket row (daily or weekly).
+// Atomically adds usage (tokens + cost) onto one bucket row (daily or weekly).
 // The row's pk encodes the bucket; `ttlDays` sets how long it survives after
-// creation so stale buckets are reaped automatically.
-async function addTokenBucket(
+// creation so stale buckets are reaped automatically. Cost is stored as integer
+// micro-USD (1e-6 USD), which keeps DynamoDB's ADD exact.
+async function addUsageBucket(
   pk: string,
   userId: string,
   usage: TokenUsage,
+  cost: number,
   ttlDays: number,
 ): Promise<void> {
   const ttl = Math.floor(Date.now() / 1000) + ttlDays * 86400;
@@ -80,32 +130,46 @@ async function addTokenBucket(
     TableName: THROTTLE_TABLE_NAME,
     Key: { pk },
     UpdateExpression:
-      'ADD inputTokens :in_, outputTokens :out_, totalTokens :tot ' +
+      'ADD inputTokens :in_, outputTokens :out_, totalTokens :tot, costMicroUsd :cost ' +
       'SET userId = if_not_exists(userId, :uid), expiresAt = if_not_exists(expiresAt, :ttl)',
     ExpressionAttributeValues: {
       ':in_': usage.inputTokens,
       ':out_': usage.outputTokens,
       ':tot': usage.totalTokens,
+      ':cost': cost,
       ':uid': userId,
       ':ttl': ttl,
     },
   }));
 }
 
-// Records token usage into both the JST daily and JST weekly buckets. The
-// Authorizer reads these on the next request to enforce the daily and weekly
-// per-user caps.
+// Records usage into both the JST daily and JST weekly buckets. Tokens are kept
+// for audit; the cost (micro-USD) is what the Authorizer enforces the budget on.
 async function recordTokenUsage(userId: string, usage: TokenUsage): Promise<void> {
   if (!THROTTLE_TABLE_NAME) return;
   if (usage.totalTokens <= 0) return;
+
+  const cost = costMicroUsd(usage);
+  if (cost === null) {
+    // Unknown model → record tokens with cost 0 so it stays visible, but it
+    // cannot count against the cost budget. Add a price entry to fix this.
+    console.log(JSON.stringify({
+      level: 'warn',
+      reason: 'PRICING_NOT_FOUND',
+      userId,
+      model: usage.model ?? null,
+      timestamp: new Date().toISOString(),
+    }));
+  }
+  const costToRecord = cost ?? 0;
 
   const dailyKey = `DAILY_TOKENS#${userId}#${jstDateString()}`;
   const weeklyKey = `WEEKLY_TOKENS#${userId}#${jstWeekStartString()}`;
 
   try {
     await Promise.all([
-      addTokenBucket(dailyKey, userId, usage, DAILY_TOKEN_TTL_DAYS),
-      addTokenBucket(weeklyKey, userId, usage, WEEKLY_TOKEN_TTL_DAYS),
+      addUsageBucket(dailyKey, userId, usage, costToRecord, DAILY_TOKEN_TTL_DAYS),
+      addUsageBucket(weeklyKey, userId, usage, costToRecord, WEEKLY_TOKEN_TTL_DAYS),
     ]);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unknown DDB error';

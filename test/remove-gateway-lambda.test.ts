@@ -175,7 +175,7 @@ describe('Preservation: Resources that must survive the refactor', () => {
   });
 });
 
-describe('Daily token cap extension', () => {
+describe('Cost budget (daily + weekly)', () => {
   let template: Template;
 
   beforeAll(() => {
@@ -186,18 +186,18 @@ describe('Daily token cap extension', () => {
     template = Template.fromStack(stack);
   });
 
-  test('Authorizer exposes daily and weekly token cap env vars', () => {
+  test('Authorizer exposes daily and weekly cost budget env vars (USD)', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: {
         Variables: Match.objectLike({
-          MAX_DAILY_TOKENS_PER_USER: Match.anyValue(),
-          MAX_WEEKLY_TOKENS_PER_USER: Match.anyValue(),
+          MAX_DAILY_COST_USD: Match.anyValue(),
+          MAX_WEEKLY_COST_USD: Match.anyValue(),
         }),
       },
     });
   });
 
-  test('Proxy Lambda exposes TTL env vars for daily and weekly token writes', () => {
+  test('Proxy Lambda exposes TTL and MODEL_PRICING env vars', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: {
         Variables: Match.objectLike({
@@ -205,35 +205,39 @@ describe('Daily token cap extension', () => {
           THROTTLE_TABLE_NAME: Match.anyValue(),
           DAILY_TOKEN_TTL_DAYS: Match.anyValue(),
           WEEKLY_TOKEN_TTL_DAYS: Match.anyValue(),
+          MODEL_PRICING: Match.anyValue(),
         }),
       },
     });
   });
 
-  test('Authorizer source checks DAILY_TOKENS and WEEKLY_TOKENS partition keys', () => {
+  test('Authorizer source enforces the daily and weekly cost budgets', () => {
     const authFile = path.join(__dirname, '..', 'lambda', 'authorizer', 'index.ts');
     const content = fs.readFileSync(authFile, 'utf-8');
     expect(content).toMatch(/DAILY_TOKENS#/);
-    expect(content).toMatch(/DAILY_TOKEN_LIMIT_EXCEEDED/);
     expect(content).toMatch(/WEEKLY_TOKENS#/);
-    expect(content).toMatch(/WEEKLY_TOKEN_LIMIT_EXCEEDED/);
+    expect(content).toMatch(/DAILY_COST_LIMIT_EXCEEDED/);
+    expect(content).toMatch(/WEEKLY_COST_LIMIT_EXCEEDED/);
+    expect(content).toMatch(/costMicroUsd/);
   });
 
-  test('Proxy source writes DAILY_TOKENS and WEEKLY_TOKENS rows via UpdateCommand ADD', () => {
+  test('Proxy source records tokens and cost via UpdateCommand ADD', () => {
     const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
     const content = fs.readFileSync(gatewayFile, 'utf-8');
     expect(content).toMatch(/DAILY_TOKENS#/);
     expect(content).toMatch(/WEEKLY_TOKENS#/);
+    expect(content).toMatch(/costMicroUsd/);
     expect(content).toMatch(/UpdateCommand/);
     expect(content).toMatch(/extractTokenUsage/);
   });
 
-  test('Agent handler emits _tokenUsage sentinel', () => {
+  test('Agent handler emits _tokenUsage sentinel including the model id', () => {
     const handlerFile = path.join(__dirname, '..', 'agent', 'handler.py');
     const content = fs.readFileSync(handlerFile, 'utf-8');
     expect(content).toMatch(/_tokenUsage/);
     expect(content).toMatch(/inputTokens/);
     expect(content).toMatch(/outputTokens/);
+    expect(content).toMatch(/"model": MODEL_ID/);
   });
 });
 
@@ -251,6 +255,16 @@ describe('extractTokenUsage parser', () => {
       inputTokens: 42,
       outputTokens: 17,
       totalTokens: 59,
+    });
+  });
+
+  test('extracts the model id when present in the sentinel', () => {
+    const buffer = 'data: {"_tokenUsage": {"inputTokens": 42, "outputTokens": 17, "totalTokens": 59, "model": "global.amazon.nova-2-lite-v1:0"}}';
+    expect(extractTokenUsage(buffer)).toEqual({
+      inputTokens: 42,
+      outputTokens: 17,
+      totalTokens: 59,
+      model: 'global.amazon.nova-2-lite-v1:0',
     });
   });
 

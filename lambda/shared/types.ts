@@ -46,6 +46,8 @@ export interface ThrottleRecord {
   outputTokens?: number;
   /** Present on token rows — cumulative total tokens (input + output) for the bucket */
   totalTokens?: number;
+  /** Present on token rows — cumulative cost in micro-USD (1e-6 USD); what the budget is enforced on */
+  costMicroUsd?: number;
   /** JWT `sub` that opened the session (stored on INVOCATIONS / token rows for audit) */
   userId?: string;
   /** Unix epoch seconds — TTL attribute for automatic expiration */

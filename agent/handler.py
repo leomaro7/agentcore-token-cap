@@ -18,6 +18,10 @@ from bedrock_agentcore.runtime import BedrockAgentCoreApp
 logger = logging.getLogger(__name__)
 app = BedrockAgentCoreApp()
 
+# The model in use. Emitted in the `_tokenUsage` sentinel so the proxy Lambda
+# can look up the correct per-token price and convert usage into a cost.
+MODEL_ID = os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0")
+
 _agent = None
 
 
@@ -40,7 +44,7 @@ def _get_agent():
             logger.info("Guardrail enabled: %s v%s", guardrail_id, guardrail_version)
 
         model = BedrockModel(
-            model_id=os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0"),
+            model_id=MODEL_ID,
             region_name=os.environ.get("AWS_REGION", "us-west-2"),
             max_tokens=4096,
             **guardrail_config,
@@ -90,10 +94,10 @@ def _extract_usage(event):
 async def handler(event, context):
     """AgentCore Runtime entry point with streaming support.
 
-    After the agent finishes, emits a final `_tokenUsage` sentinel event so the
-    proxy Lambda can record per-user token consumption in DynamoDB. The
-    Authorizer reads that accumulation on the next request to enforce the
-    per-user daily and weekly token caps.
+    After the agent finishes, emits a final `_tokenUsage` sentinel event (with the
+    model id, so cost can be computed downstream) so the proxy Lambda can record
+    per-user cost in DynamoDB. The Authorizer reads that accumulation on the next
+    request to enforce the per-user daily and weekly cost budgets.
     """
     logger.info("Handler invoked with event: %s", event)
     input_tokens_total = 0
@@ -123,6 +127,7 @@ async def handler(event, context):
                 "inputTokens": input_tokens_total,
                 "outputTokens": output_tokens_total,
                 "totalTokens": total_tokens,
+                "model": MODEL_ID,
             }
         }
 

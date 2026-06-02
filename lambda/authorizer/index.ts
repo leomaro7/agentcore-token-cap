@@ -35,8 +35,10 @@ const COGNITO_ISSUER = process.env.COGNITO_ISSUER ?? '';
 const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS_PER_USER ?? '5', 10);
 const MAX_INVOCATIONS = parseInt(process.env.MAX_INVOCATIONS_PER_SESSION ?? '100', 10);
 const SESSION_TTL_SECONDS = parseInt(process.env.SESSION_TTL_HOURS ?? '24', 10) * 3600;
-const MAX_DAILY_TOKENS = parseInt(process.env.MAX_DAILY_TOKENS_PER_USER ?? '100000', 10);
-const MAX_WEEKLY_TOKENS = parseInt(process.env.MAX_WEEKLY_TOKENS_PER_USER ?? '500000', 10);
+// Cost budgets are configured in USD but enforced in micro-USD (1e-6 USD), the
+// integer unit the Proxy Lambda accumulates in DynamoDB.
+const MAX_DAILY_COST_MICRO_USD = Math.round(parseFloat(process.env.MAX_DAILY_COST_USD ?? '5') * 1_000_000);
+const MAX_WEEKLY_COST_MICRO_USD = Math.round(parseFloat(process.env.MAX_WEEKLY_COST_USD ?? '25') * 1_000_000);
 
 const ddbClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -227,12 +229,12 @@ export async function handler(
       .digest('hex');
 
     // Step 5a: Token budgets — block before invocation if the accumulated tokens
-    // already exceed the daily OR the weekly cap. Both buckets are keyed by JST
-    // (UTC+9): the daily bucket rolls over at JST 00:00 and the weekly bucket at
-    // JST 00:00 on Monday. The daily cap stops a single-day burst; the weekly cap
-    // is the realistic ceiling for users who only work on weekdays. Token
-    // accounting itself is updated by the Proxy Lambda after each AgentCore call
-    // completes (see lambda/gateway).
+    // already exceed the daily OR the weekly cost budget. Both buckets are keyed
+    // by JST (UTC+9): the daily bucket rolls over at JST 00:00 and the weekly
+    // bucket at JST 00:00 on Monday. The daily budget stops a single-day burst;
+    // the weekly budget is the realistic ceiling for users who only work on
+    // weekdays. Cost (micro-USD) is accumulated by the Proxy Lambda after each
+    // AgentCore call completes (see lambda/gateway).
     const today = jstDateString();
     const weekStart = jstWeekStartString();
     const dailyTokenKey = `DAILY_TOKENS#${claims.sub}#${today}`;
@@ -247,28 +249,28 @@ export async function handler(
         Key: { pk: weeklyTokenKey },
       })),
     ]);
-    const usedDailyTokens = (dailyTokenRecord.Item?.totalTokens as number | undefined) ?? 0;
-    const usedWeeklyTokens = (weeklyTokenRecord.Item?.totalTokens as number | undefined) ?? 0;
-    if (usedDailyTokens >= MAX_DAILY_TOKENS) {
+    const usedDailyCost = (dailyTokenRecord.Item?.costMicroUsd as number | undefined) ?? 0;
+    const usedWeeklyCost = (weeklyTokenRecord.Item?.costMicroUsd as number | undefined) ?? 0;
+    if (usedDailyCost >= MAX_DAILY_COST_MICRO_USD) {
       logAuthorization({
         userId: claims.sub,
         sessionId,
         decision: 'Deny',
-        reason: 'DAILY_TOKEN_LIMIT_EXCEEDED',
-        usedTokens: usedDailyTokens,
-        maxDailyTokens: MAX_DAILY_TOKENS,
+        reason: 'DAILY_COST_LIMIT_EXCEEDED',
+        usedCostUsd: usedDailyCost / 1_000_000,
+        maxDailyCostUsd: MAX_DAILY_COST_MICRO_USD / 1_000_000,
         timestamp: now,
       });
       return generatePolicy(claims.sub, 'Deny', methodArn);
     }
-    if (usedWeeklyTokens >= MAX_WEEKLY_TOKENS) {
+    if (usedWeeklyCost >= MAX_WEEKLY_COST_MICRO_USD) {
       logAuthorization({
         userId: claims.sub,
         sessionId,
         decision: 'Deny',
-        reason: 'WEEKLY_TOKEN_LIMIT_EXCEEDED',
-        usedTokens: usedWeeklyTokens,
-        maxWeeklyTokens: MAX_WEEKLY_TOKENS,
+        reason: 'WEEKLY_COST_LIMIT_EXCEEDED',
+        usedCostUsd: usedWeeklyCost / 1_000_000,
+        maxWeeklyCostUsd: MAX_WEEKLY_COST_MICRO_USD / 1_000_000,
         timestamp: now,
       });
       return generatePolicy(claims.sub, 'Deny', methodArn);

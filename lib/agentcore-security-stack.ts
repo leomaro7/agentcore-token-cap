@@ -190,8 +190,9 @@ export class AgentCoreSecurityStack extends cdk.Stack {
         MAX_SESSIONS_PER_USER: '5',
         MAX_INVOCATIONS_PER_SESSION: '100',
         SESSION_TTL_HOURS: '24',
-        MAX_DAILY_TOKENS_PER_USER: '100000',
-        MAX_WEEKLY_TOKENS_PER_USER: '500000',
+        // Per-user cost budgets in USD (enforced as micro-USD internally).
+        MAX_DAILY_COST_USD: '5',
+        MAX_WEEKLY_COST_USD: '25',
       },
       bundling: { minify: true, sourceMap: true },
     });
@@ -292,6 +293,13 @@ export class AgentCoreSecurityStack extends cdk.Stack {
         THROTTLE_TABLE_NAME: throttleTable.tableName,
         DAILY_TOKEN_TTL_DAYS: '7',
         WEEKLY_TOKEN_TTL_DAYS: '14',
+        // Per-model price in USD per 1,000,000 tokens. Keys must match the model
+        // id the agent emits (MODEL_ID above). Values are the cross-region
+        // (`global.`) on-demand rates for ap-northeast-1, verified via the AWS
+        // Price List API (2026-05). Re-verify when the model or region changes.
+        MODEL_PRICING: JSON.stringify({
+          'global.amazon.nova-2-lite-v1:0': { inputPerMTokUsd: 0.36, outputPerMTokUsd: 3.01 },
+        }),
       },
       bundling: { minify: true, sourceMap: true },
     });

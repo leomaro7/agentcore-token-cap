@@ -32,8 +32,8 @@ sequenceDiagram
     A->>A: compositeSessionId =<br/>sha256(uuid:jwtSub)
 
     A->>D: GetItem DAILY_TOKENS#sub#jstDay<br/>GetItem WEEKLY_TOKENS#sub#jstWeek
-    D-->>A: totalTokens (or none)
-    A->>A: deny if daily >= MAX_DAILY_TOKENS<br/>or weekly >= MAX_WEEKLY_TOKENS
+    D-->>A: costMicroUsd (or none)
+    A->>A: deny if daily cost >= MAX_DAILY_COST<br/>or weekly cost >= MAX_WEEKLY_COST
 
     alt New session
         A->>D: UpdateItem USER#sub<br/>condition: sessionCount < MAX
@@ -54,7 +54,7 @@ sequenceDiagram
         R-->>P: Agent response (stream + _tokenUsage)
         P-->>G: 200 + body
         G-->>C: 200 + agent response
-        P->>D: UpdateItem DAILY_TOKENS#sub#jstDay<br/>UpdateItem WEEKLY_TOKENS#sub#jstWeek<br/>ADD inputTokens, outputTokens, totalTokens
+        P->>D: UpdateItem DAILY_TOKENS#sub#jstDay<br/>UpdateItem WEEKLY_TOKENS#sub#jstWeek<br/>ADD tokens + costMicroUsd
     end
 ```
 
@@ -87,21 +87,22 @@ Lambda Authorizer は、DynamoDB のアトミックカウンターを使用し�
 
 制限は環境変数（`MAX_SESSIONS_PER_USER`、`MAX_INVOCATIONS_PER_SESSION`、`SESSION_TTL_HOURS`）で設定可能です。専用のスロットルテーブルは、単一の `pk` 文字列パーティションキーと、プレフィックス付きの合成キー（`USER#<sub>`、`INVOCATIONS#<compositeSessionId>`、`DAILY_TOKENS#<sub>#<YYYY-MM-DD>`、`WEEKLY_TOKENS#<sub>#<YYYY-MM-DD>`）を使用します。
 
-### 5. ユーザーごとのトークン予算（日次＋週次、token-cap 拡張）
+### 5. ユーザーごとのコスト予算（日次＋週次、token-cap 拡張）
 
-リクエスト数のスロットリングだけでは、トークンレベルのコストスパイクを防ぐことはできません。単一ユーザーが 1 回の巨大なプロンプトで予算を使い果たす可能性があります。このサンプルは、アップストリームの `aws-samples/sample-expose-agentcore-via-api-gateway` リファレンスを、**ユーザーごとの日次キャップと週次キャップの二段構え**で拡張しています。予算の集計境界はすべて **JST（日本標準時、UTC+9）** で、日次は JST 0:00、週次は JST の月曜 0:00 にリセットされます。
+リクエスト数のスロットリングだけでは、コストスパイクを防ぐことはできません。単一ユーザーが 1 回の巨大なプロンプトで予算を使い果たす可能性があります。このサンプルは、アップストリームの `aws-samples/sample-expose-agentcore-via-api-gateway` リファレンスを、**ユーザーごとの日次・週次のコスト予算（USD）** で拡張しています。トークン数ではなく**金額**で制限するのは、モデルや入力／出力で単価が異なり、トークン数 ≠ コストだからです。予算の集計境界はすべて **JST（日本標準時、UTC+9）** で、日次は JST 0:00、週次は JST の月曜 0:00 にリセットされます。
 
-- Strands エージェント（`agent/handler.py`）は、ストリーミング中に Bedrock Converse のメタデータイベントを検査し、入力／出力トークンを累積し、ストリーム終了時に `_tokenUsage` センチネルイベントを発行します。
-- Proxy Lambda（`lambda/gateway/index.ts`）は、AgentCore のレスポンスストリームをバッファリングしながらクライアントへ分岐（tee）して返します。ストリーム終了後、バッファからセンチネルをパースし、消費されたトークンを DynamoDB の `ADD`（アトミックなインクリメント）を介して `DAILY_TOKENS#<sub>#<JST日付>` と `WEEKLY_TOKENS#<sub>#<JST週の月曜>` の両方の行に書き込みます。
-- Lambda Authorizer（`lambda/authorizer/index.ts`）は、すべてのリクエストで日次・週次の両カウンターを読み取り、日次が `MAX_DAILY_TOKENS_PER_USER`（デフォルト: 100,000 トークン／ユーザー／日）を超えていれば `DAILY_TOKEN_LIMIT_EXCEEDED`、週次が `MAX_WEEKLY_TOKENS_PER_USER`（デフォルト: 500,000 トークン／ユーザー／週）を超えていれば `WEEKLY_TOKEN_LIMIT_EXCEEDED` で拒否します。DAILY_TOKENS の行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）、WEEKLY_TOKENS の行は `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
+- Strands エージェント（`agent/handler.py`）は、ストリーミング中に Bedrock Converse のメタデータイベントを検査して入力／出力トークンを累積し、ストリーム終了時に `_tokenUsage` センチネル（**モデル id を含む**）を発行します。
+- Proxy Lambda（`lambda/gateway/index.ts`）は、AgentCore のレスポンスストリームをクライアントへ分岐（tee）しつつバッファリングします。ストリーム終了後、センチネルをパースし、**モデル別の単価表（`MODEL_PRICING`）でトークンをコストに換算**し、トークン（監査用）とコスト（micro-USD）を `DAILY_TOKENS#<sub>#<JST日付>` と `WEEKLY_TOKENS#<sub>#<JST週の月曜>` の両行に `ADD`（アトミックなインクリメント）で書き込みます。
+- Lambda Authorizer（`lambda/authorizer/index.ts`）は、すべてのリクエストで日次・週次の**累積コスト**を読み取り、日次が `MAX_DAILY_COST_USD`（デフォルト: 5 USD／ユーザー／日）を超えていれば `DAILY_COST_LIMIT_EXCEEDED`、週次が `MAX_WEEKLY_COST_USD`（デフォルト: 25 USD／ユーザー／週）を超えていれば `WEEKLY_COST_LIMIT_EXCEEDED` で拒否します。行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）／ `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
 
-JST 週は月曜 0:00 起算（月曜〜日曜）です。日次キャップが単一日のバーストを抑え、週次キャップが「平日しか使わない」企業利用での現実的な上限として機能します。制限は環境変数（`MAX_DAILY_TOKENS_PER_USER`、`MAX_WEEKLY_TOKENS_PER_USER`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`）で設定可能です。
+JST 週は月曜 0:00 起算（月曜〜日曜）です。日次予算が単一日のバーストを抑え、週次予算が「平日しか使わない」企業利用での現実的な上限として機能します。設定は環境変数（`MAX_DAILY_COST_USD`、`MAX_WEEKLY_COST_USD`、`MODEL_PRICING`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`）で変更できます。
 
 **留意すべきトレードオフ:**
 
-- このキャップは **事後的（post-hoc）** に強制されます。トークン消費量はエージェントの処理完了後にしかわからないため、ユーザーは 1 回の呼び出し分だけしきい値を超過できてしまいます。厳密な保証が必要な場合は、モデルの `max_tokens` も制約し、巨大なプロンプトをプロキシで拒否してください。
+- このキャップは **事後的（post-hoc）** に強制されます。コストはエージェントの処理完了後にしかわからないため、ユーザーは 1 回の呼び出し分だけしきい値を超過できてしまいます。厳密な保証が必要な場合は、モデルの `max_tokens` も制約し、巨大なプロンプトをプロキシで拒否してください。
+- **単価表（`MODEL_PRICING`）は手動で最新化する必要があります。** 既定値は `global.amazon.nova-2-lite-v1:0` のクロスリージョン（`global.`）オンデマンド単価を ap-northeast-1 で AWS Price List API により確認した値（入力 $0.36 / 出力 $3.01 per 1M トークン、2026-05 時点）です。モデルやリージョン、料金改定があれば [Amazon Bedrock 料金](https://aws.amazon.com/bedrock/pricing/) で再確認してください。単価表に無いモデルはコスト 0 として記録され（`PRICING_NOT_FOUND` を警告ログ）、予算には計上されません。
 - 日次・週次の区切りは **JST（UTC+9）** です。JST は夏時間がないため固定オフセットで正確です。別のタイムゾーンや週の起点が必要な場合は `lambda/shared/period.ts` の `jstDateString()` / `jstWeekStartString()` を調整してください。
-- トークンの集計は、Strands のストリームイベントが Bedrock の `metadata.usage` を表面化することに依存しています。フレームワークを差し替える場合は、`agent/handler.py` の `_extract_usage` 関数を再検証してください。
+- トークンの集計は、Strands のストリームイベントが Bedrock の `metadata.usage` を表面化することに依存しています。フレームワークやモデルを差し替える場合は、`agent/handler.py` の `_extract_usage`（読み取り）と `MODEL_PRICING`（単価）を再検証してください。
 
 ## プロジェクト構成
 
