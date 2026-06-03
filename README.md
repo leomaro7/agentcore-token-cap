@@ -31,10 +31,6 @@ sequenceDiagram
     A->>A: Validate UUID v4 format
     A->>A: compositeSessionId =<br/>sha256(uuid:jwtSub)
 
-    A->>D: GetItem DAILY_TOKENS#sub#jstDay<br/>GetItem WEEKLY_TOKENS#sub#jstWeek
-    D-->>A: costMicroUsd (or none)
-    A->>A: deny if daily cost >= MAX_DAILY_COST<br/>or weekly cost >= MAX_WEEKLY_COST
-
     alt New session
         A->>D: UpdateItem USER#sub<br/>condition: sessionCount < MAX
         D-->>A: OK / ConditionalCheckFailed
@@ -44,17 +40,23 @@ sequenceDiagram
         D-->>A: OK / ConditionalCheckFailed
     end
 
-    alt Any check fails
+    alt Auth/session check fails
         A-->>G: Deny (fail-secure)
         G-->>C: 401 / 403
     else All checks pass
         A-->>G: Allow<br/>context { userId, compositeSessionId }
         G->>P: Invoke proxy<br/>(with authorizer context)
-        P->>R: InvokeAgentRuntime<br/>runtimeSessionId = compositeSessionId
-        R-->>P: Agent response (stream + _tokenUsage)
-        P-->>G: 200 + body
-        G-->>C: 200 + agent response
-        P->>D: UpdateItem DAILY_TOKENS#sub#jstDay<br/>UpdateItem WEEKLY_TOKENS#sub#jstWeek<br/>ADD tokens + costMicroUsd
+        P->>D: GetItem DAILY_TOKENS#sub#jstDay<br/>GetItem WEEKLY_TOKENS#sub#jstWeek
+        D-->>P: costMicroUsd (or none)
+        alt Over daily or weekly budget
+            P-->>C: 429 { code, scope, usedUsd,<br/>limitUsd, resetsAt } + Retry-After
+        else Within budget
+            P->>R: InvokeAgentRuntime<br/>runtimeSessionId = compositeSessionId
+            R-->>P: Agent response (stream + _tokenUsage)
+            P-->>G: 200 + body
+            G-->>C: 200 + agent response
+            P->>D: UpdateItem DAILY_TOKENS#sub#jstDay<br/>UpdateItem WEEKLY_TOKENS#sub#jstWeek<br/>ADD tokens + costMicroUsd
+        end
     end
 ```
 
@@ -93,9 +95,11 @@ Lambda Authorizer は、DynamoDB のアトミックカウンターを使用し�
 
 - Strands エージェント（`agent/handler.py`）は、ストリーミング中に Bedrock Converse のメタデータイベントを検査して入力／出力トークンを累積し、ストリーム終了時に `_tokenUsage` センチネル（**モデル id を含む**）を発行します。
 - Proxy Lambda（`lambda/gateway/index.ts`）は、AgentCore のレスポンスストリームをクライアントへ分岐（tee）しつつバッファリングします。ストリーム終了後、センチネルをパースし、**モデル別の単価表（`MODEL_PRICING`）でトークンをコストに換算**し、トークン（監査用）とコスト（micro-USD）を `DAILY_TOKENS#<sub>#<JST日付>` と `WEEKLY_TOKENS#<sub>#<JST週の月曜>` の両行に `ADD`（アトミックなインクリメント）で書き込みます。
-- Lambda Authorizer（`lambda/authorizer/index.ts`）は、すべてのリクエストで日次・週次の**累積コスト**を読み取り、日次が `MAX_DAILY_COST_USD`（デフォルト: 5 USD／ユーザー／日）を超えていれば `DAILY_COST_LIMIT_EXCEEDED`、週次が `MAX_WEEKLY_COST_USD`（デフォルト: 25 USD／ユーザー／週）を超えていれば `WEEKLY_COST_LIMIT_EXCEEDED` で拒否します。行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）／ `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
+- 予算の判定は **Proxy Lambda（`lambda/gateway/index.ts`）が AgentCore 呼び出しの前に**行います。日次・週次の**累積コスト**を読み取り、日次が `MAX_DAILY_COST_USD`（デフォルト: 5 USD／ユーザー／日）または週次が `MAX_WEEKLY_COST_USD`（デフォルト: 25 USD／ユーザー／週）を超えていれば、AgentCore を呼ばずに **HTTP 429** と構造化ボディ（`code` / `scope`（daily|weekly）/ `usedUsd` / `limitUsd` / `resetsAt`）＋ `Retry-After` ヘッダーを返します。行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）／ `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
 
-JST 週は月曜 0:00 起算（月曜〜日曜）です。日次予算が単一日のバーストを抑え、週次予算が「平日しか使わない」企業利用での現実的な上限として機能します。設定は環境変数（`MAX_DAILY_COST_USD`、`MAX_WEEKLY_COST_USD`、`MODEL_PRICING`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`）で変更できます。
+判定を Authorizer ではなく Proxy で行うのは、REQUEST 型 Authorizer が汎用の Allow/Deny しか返せず「どの予算をいくら超過し、いつ復活するか」をクライアントに伝えられないためです。呼び出し元は認証済みなので、自分の予算状況を返すのは安全で UX も良好です（一般的なレート制限と同じ 429 + `Retry-After`）。なお Proxy 起動分のわずかなコストは生じますが、超過時は **AgentCore を呼ばない**ため高額な課金は発生しません。予算読み取りが失敗した場合はフェイルオープン（`BUDGET_READ_FAILED` を警告ログに記録して通過）とし、可用性を優先します。
+
+JST 週は月曜 0:00 起算（月曜〜日曜）です。日次予算が単一日のバーストを抑え、週次予算が「平日しか使わない」企業利用での現実的な上限として機能します。設定は環境変数（`MAX_DAILY_COST_USD`、`MAX_WEEKLY_COST_USD`、`MODEL_PRICING`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`、いずれも Proxy Lambda）で変更できます。
 
 **留意すべきトレードオフ:**
 

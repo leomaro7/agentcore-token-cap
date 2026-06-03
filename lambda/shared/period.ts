@@ -33,3 +33,30 @@ export function jstWeekStartString(now: number = Date.now()): string {
   clock.setUTCDate(clock.getUTCDate() - daysSinceMonday);
   return clock.toISOString().slice(0, 10);
 }
+
+/** Formats a JST date string (`YYYY-MM-DD`) as a JST midnight ISO-8601 instant. */
+function jstMidnightIso(dateString: string): string {
+  return `${dateString}T00:00:00+09:00`;
+}
+
+/**
+ * The next daily reset: tomorrow's JST 00:00, as an ISO-8601 string with the
+ * +09:00 offset. This is when the daily cost bucket rolls over to zero.
+ */
+export function jstNextDailyResetIso(now: number = Date.now()): string {
+  const clock = jstClock(now);
+  clock.setUTCDate(clock.getUTCDate() + 1);
+  return jstMidnightIso(clock.toISOString().slice(0, 10));
+}
+
+/**
+ * The next weekly reset: next Monday's JST 00:00, as an ISO-8601 string with the
+ * +09:00 offset. This is when the weekly cost bucket rolls over to zero.
+ */
+export function jstNextWeeklyResetIso(now: number = Date.now()): string {
+  const clock = jstClock(now);
+  const dayOfWeek = clock.getUTCDay();
+  const daysSinceMonday = (dayOfWeek + 6) % 7;
+  clock.setUTCDate(clock.getUTCDate() - daysSinceMonday + 7);
+  return jstMidnightIso(clock.toISOString().slice(0, 10));
+}

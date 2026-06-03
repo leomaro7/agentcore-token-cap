@@ -49,12 +49,15 @@ describe('Gateway Lambda must remain a thin proxy (no session checks)', () => {
     }
   });
 
-  test('Gateway Lambda source must NOT perform DynamoDB read lookups', () => {
-    // Write-only (UpdateCommand) is permitted for token accounting.
-    // Reads (GetCommand) would imply session lookup logic — forbidden.
+  test('Gateway Lambda source must NOT read session/user rows', () => {
+    // Reading the cost buckets (DAILY_TOKENS/WEEKLY_TOKENS) via GetCommand is
+    // allowed — that is the cost-budget gate. Reading session-ownership rows
+    // (USER# / INVOCATIONS#), or scanning/querying, would be session logic and
+    // is forbidden in the thin proxy.
     const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
     const content = fs.readFileSync(gatewayFile, 'utf-8');
-    expect(content).not.toMatch(/GetCommand/);
+    expect(content).not.toMatch(/USER#/);
+    expect(content).not.toMatch(/INVOCATIONS#/);
     expect(content).not.toMatch(/QueryCommand/);
     expect(content).not.toMatch(/ScanCommand/);
   });
@@ -186,18 +189,7 @@ describe('Cost budget (daily + weekly)', () => {
     template = Template.fromStack(stack);
   });
 
-  test('Authorizer exposes daily and weekly cost budget env vars (USD)', () => {
-    template.hasResourceProperties('AWS::Lambda::Function', {
-      Environment: {
-        Variables: Match.objectLike({
-          MAX_DAILY_COST_USD: Match.anyValue(),
-          MAX_WEEKLY_COST_USD: Match.anyValue(),
-        }),
-      },
-    });
-  });
-
-  test('Proxy Lambda exposes TTL and MODEL_PRICING env vars', () => {
+  test('Proxy Lambda exposes cost budget, TTL and MODEL_PRICING env vars', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: {
         Variables: Match.objectLike({
@@ -206,19 +198,29 @@ describe('Cost budget (daily + weekly)', () => {
           DAILY_TOKEN_TTL_DAYS: Match.anyValue(),
           WEEKLY_TOKEN_TTL_DAYS: Match.anyValue(),
           MODEL_PRICING: Match.anyValue(),
+          MAX_DAILY_COST_USD: Match.anyValue(),
+          MAX_WEEKLY_COST_USD: Match.anyValue(),
         }),
       },
     });
   });
 
-  test('Authorizer source enforces the daily and weekly cost budgets', () => {
+  test('Authorizer no longer enforces the cost budget (moved to the proxy)', () => {
     const authFile = path.join(__dirname, '..', 'lambda', 'authorizer', 'index.ts');
     const content = fs.readFileSync(authFile, 'utf-8');
+    expect(content).not.toMatch(/COST_LIMIT_EXCEEDED/);
+    expect(content).not.toMatch(/MAX_DAILY_COST/);
+  });
+
+  test('Proxy enforces the cost budget and returns a structured 429', () => {
+    const gatewayFile = path.join(__dirname, '..', 'lambda', 'gateway', 'index.ts');
+    const content = fs.readFileSync(gatewayFile, 'utf-8');
     expect(content).toMatch(/DAILY_TOKENS#/);
     expect(content).toMatch(/WEEKLY_TOKENS#/);
-    expect(content).toMatch(/DAILY_COST_LIMIT_EXCEEDED/);
-    expect(content).toMatch(/WEEKLY_COST_LIMIT_EXCEEDED/);
-    expect(content).toMatch(/costMicroUsd/);
+    expect(content).toMatch(/COST_LIMIT_EXCEEDED/);
+    expect(content).toMatch(/statusCode: 429/);
+    expect(content).toMatch(/resetsAt/);
+    expect(content).toMatch(/Retry-After/);
   });
 
   test('Proxy source records tokens and cost via UpdateCommand ADD', () => {
@@ -284,7 +286,7 @@ describe('extractTokenUsage parser', () => {
 
 describe('JST period helpers', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { jstDateString, jstWeekStartString } = require('../lambda/shared/period');
+  const { jstDateString, jstWeekStartString, jstNextDailyResetIso, jstNextWeeklyResetIso } = require('../lambda/shared/period');
 
   const at = (iso: string) => new Date(iso).getTime();
 
@@ -309,5 +311,21 @@ describe('JST period helpers', () => {
     expect(jstWeekStartString(at('2026-06-07T14:59:59Z'))).toBe('2026-06-01');
     // 2026-06-07T15:00:00Z is Monday 00:00 JST → new week (Mon 2026-06-08).
     expect(jstWeekStartString(at('2026-06-07T15:00:00Z'))).toBe('2026-06-08');
+  });
+
+  test('jstNextDailyResetIso is tomorrow JST 00:00 (+09:00)', () => {
+    // 2026-06-02 23:00 JST → next reset 2026-06-03 00:00 JST.
+    expect(jstNextDailyResetIso(at('2026-06-02T14:00:00Z'))).toBe('2026-06-03T00:00:00+09:00');
+    // Just after JST midnight (2026-06-03 00:30 JST) → next reset 2026-06-04.
+    expect(jstNextDailyResetIso(at('2026-06-02T15:30:00Z'))).toBe('2026-06-04T00:00:00+09:00');
+  });
+
+  test('jstNextWeeklyResetIso is next Monday JST 00:00 (+09:00)', () => {
+    // Tuesday 2026-06-02 (JST) → next Monday 2026-06-08.
+    expect(jstNextWeeklyResetIso(at('2026-06-02T03:00:00Z'))).toBe('2026-06-08T00:00:00+09:00');
+    // Sunday 2026-06-07 23:00 JST → next Monday 2026-06-08.
+    expect(jstNextWeeklyResetIso(at('2026-06-07T14:00:00Z'))).toBe('2026-06-08T00:00:00+09:00');
+    // Monday 2026-06-08 00:30 JST → next Monday 2026-06-15.
+    expect(jstNextWeeklyResetIso(at('2026-06-07T15:30:00Z'))).toBe('2026-06-15T00:00:00+09:00');
   });
 });

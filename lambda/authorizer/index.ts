@@ -24,7 +24,6 @@ import type {
   AuthorizerResponse,
   JWTClaims,
 } from '../shared/types';
-import { jstDateString, jstWeekStartString } from '../shared/period';
 
 // ---------------------------------------------------------------------------
 // Clients (initialized once per cold start)
@@ -35,10 +34,6 @@ const COGNITO_ISSUER = process.env.COGNITO_ISSUER ?? '';
 const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS_PER_USER ?? '5', 10);
 const MAX_INVOCATIONS = parseInt(process.env.MAX_INVOCATIONS_PER_SESSION ?? '100', 10);
 const SESSION_TTL_SECONDS = parseInt(process.env.SESSION_TTL_HOURS ?? '24', 10) * 3600;
-// Cost budgets are configured in USD but enforced in micro-USD (1e-6 USD), the
-// integer unit the Proxy Lambda accumulates in DynamoDB.
-const MAX_DAILY_COST_MICRO_USD = Math.round(parseFloat(process.env.MAX_DAILY_COST_USD ?? '5') * 1_000_000);
-const MAX_WEEKLY_COST_MICRO_USD = Math.round(parseFloat(process.env.MAX_WEEKLY_COST_USD ?? '25') * 1_000_000);
 
 const ddbClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -228,55 +223,12 @@ export async function handler(
       .update(`${sessionId}:${claims.sub}`)
       .digest('hex');
 
-    // Step 5a: Token budgets — block before invocation if the accumulated tokens
-    // already exceed the daily OR the weekly cost budget. Both buckets are keyed
-    // by JST (UTC+9): the daily bucket rolls over at JST 00:00 and the weekly
-    // bucket at JST 00:00 on Monday. The daily budget stops a single-day burst;
-    // the weekly budget is the realistic ceiling for users who only work on
-    // weekdays. Cost (micro-USD) is accumulated by the Proxy Lambda after each
-    // AgentCore call completes (see lambda/gateway).
-    const today = jstDateString();
-    const weekStart = jstWeekStartString();
-    const dailyTokenKey = `DAILY_TOKENS#${claims.sub}#${today}`;
-    const weeklyTokenKey = `WEEKLY_TOKENS#${claims.sub}#${weekStart}`;
-    const [dailyTokenRecord, weeklyTokenRecord] = await Promise.all([
-      ddbClient.send(new GetCommand({
-        TableName: THROTTLE_TABLE_NAME,
-        Key: { pk: dailyTokenKey },
-      })),
-      ddbClient.send(new GetCommand({
-        TableName: THROTTLE_TABLE_NAME,
-        Key: { pk: weeklyTokenKey },
-      })),
-    ]);
-    const usedDailyCost = (dailyTokenRecord.Item?.costMicroUsd as number | undefined) ?? 0;
-    const usedWeeklyCost = (weeklyTokenRecord.Item?.costMicroUsd as number | undefined) ?? 0;
-    if (usedDailyCost >= MAX_DAILY_COST_MICRO_USD) {
-      logAuthorization({
-        userId: claims.sub,
-        sessionId,
-        decision: 'Deny',
-        reason: 'DAILY_COST_LIMIT_EXCEEDED',
-        usedCostUsd: usedDailyCost / 1_000_000,
-        maxDailyCostUsd: MAX_DAILY_COST_MICRO_USD / 1_000_000,
-        timestamp: now,
-      });
-      return generatePolicy(claims.sub, 'Deny', methodArn);
-    }
-    if (usedWeeklyCost >= MAX_WEEKLY_COST_MICRO_USD) {
-      logAuthorization({
-        userId: claims.sub,
-        sessionId,
-        decision: 'Deny',
-        reason: 'WEEKLY_COST_LIMIT_EXCEEDED',
-        usedCostUsd: usedWeeklyCost / 1_000_000,
-        maxWeeklyCostUsd: MAX_WEEKLY_COST_MICRO_USD / 1_000_000,
-        timestamp: now,
-      });
-      return generatePolicy(claims.sub, 'Deny', methodArn);
-    }
+    // Cost budgets (daily/weekly) are NOT enforced here. Because a REQUEST
+    // authorizer can only return a generic Allow/Deny, it cannot tell the caller
+    // which budget was hit or how much is left. The Proxy Lambda enforces the
+    // cost budget instead and returns a structured 429 (see lambda/gateway).
 
-    // Step 5b: Throttling — per-user session limit + per-session invocation limit.
+    // Step 5: Throttling — per-user session limit + per-session invocation limit.
     // Uses synthetic prefixed keys in the throttle table:
     //   INVOCATIONS#<compositeSessionId> — tracks invocation count per session
     //   USER#<sub>                       — tracks active session count per user
