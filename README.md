@@ -97,7 +97,7 @@ Lambda Authorizer は、DynamoDB のアトミックカウンターを使用し�
 - Proxy Lambda（`lambda/gateway/index.ts`）は、AgentCore のレスポンスストリームをクライアントへ分岐（tee）しつつバッファリングします。ストリーム終了後、センチネルをパースし、**モデル別の単価表（`MODEL_PRICING`）でトークンをコストに換算**し、トークン（監査用）とコスト（micro-USD）を `DAILY_TOKENS#<sub>#<JST日付>` と `WEEKLY_TOKENS#<sub>#<JST週の月曜>` の両行に `ADD`（アトミックなインクリメント）で書き込みます。
 - 予算の判定は **Proxy Lambda（`lambda/gateway/index.ts`）が AgentCore 呼び出しの前に**行います。日次・週次の**累積コスト**を読み取り、日次が `MAX_DAILY_COST_USD`（デフォルト: 5 USD／ユーザー／日）または週次が `MAX_WEEKLY_COST_USD`（デフォルト: 25 USD／ユーザー／週）を超えていれば、AgentCore を呼ばずに **HTTP 429** と構造化ボディ（`code` / `scope`（daily|weekly）/ `usedUsd` / `limitUsd` / `resetsAt`）＋ `Retry-After` ヘッダーを返します。行は `DAILY_TOKEN_TTL_DAYS`（デフォルト: 7）／ `WEEKLY_TOKEN_TTL_DAYS`（デフォルト: 14）後に DynamoDB TTL で期限切れになります。
 
-判定を Authorizer ではなく Proxy で行うのは、REQUEST 型 Authorizer が汎用の Allow/Deny しか返せず「どの予算をいくら超過し、いつ復活するか」をクライアントに伝えられないためです。呼び出し元は認証済みなので、自分の予算状況を返すのは安全で UX も良好です（一般的なレート制限と同じ 429 + `Retry-After`）。なお Proxy 起動分のわずかなコストは生じますが、超過時は **AgentCore を呼ばない**ため高額な課金は発生しません。予算読み取りが失敗した場合はフェイルオープン（`BUDGET_READ_FAILED` を警告ログに記録して通過）とし、可用性を優先します。
+判定を Authorizer ではなく Proxy で行うのは、REQUEST 型 Authorizer が汎用の Allow/Deny しか返せず「どの予算をいくら超過し、いつ復活するか」をクライアントに伝えられないためです。呼び出し元は認証済みなので、自分の予算状況を返すのは安全で UX も良好です（一般的なレート制限と同じ 429 + `Retry-After`）。なお Proxy 起動分のわずかなコストは生じますが、超過時は **AgentCore を呼ばない**ため高額な課金は発生しません。予算読み取りが失敗した場合はフェイルオープン（`BUDGET_READ_FAILED` を警告ログに記録して通過）とし、可用性を優先します。この設計の経緯は [`docs/cost-budget-enforcement-in-proxy.md`](docs/cost-budget-enforcement-in-proxy.md) を参照してください。
 
 JST 週は月曜 0:00 起算（月曜〜日曜）です。日次予算が単一日のバーストを抑え、週次予算が「平日しか使わない」企業利用での現実的な上限として機能します。設定は環境変数（`MAX_DAILY_COST_USD`、`MAX_WEEKLY_COST_USD`、`MODEL_PRICING`、`DAILY_TOKEN_TTL_DAYS`、`WEEKLY_TOKEN_TTL_DAYS`、いずれも Proxy Lambda）で変更できます。
 
@@ -111,13 +111,15 @@ JST 週は月曜 0:00 起算（月曜〜日曜）です。日次予算が単一�
 ## プロジェクト構成
 
 ```
-agentcore-runtime-security-sample/
+agentcore-token-cap/
 ├── bin/app.ts                          # CDK アプリのエントリポイント
 ├── lib/agentcore-security-stack.ts     # 単一の CDK スタック（全リソース）
 ├── lambda/
 │   ├── authorizer/index.ts             # JWT 検証 + 合成ハッシュ + スロットリング
-│   ├── gateway/index.ts                # 薄いプロキシ → AgentCore Runtime
-│   └── shared/types.ts                 # 共有 TypeScript インターフェース
+│   ├── gateway/index.ts                # プロキシ + コスト計上 + 予算判定（429）
+│   └── shared/
+│       ├── types.ts                    # 共有 TypeScript インターフェース
+│       └── period.ts                   # JST の日付 / 週 / リセット時刻ヘルパー
 ├── agent/
 │   ├── handler.py                      # Strands Agent（Python、Runtime にデプロイ）
 │   └── requirements.txt
@@ -127,6 +129,9 @@ agentcore-runtime-security-sample/
 │   ├── test-agent-direct.ts            # AgentCore Runtime への直接呼び出しテスト
 │   ├── test-security-controls.sh / .ps1 # エンドツーエンドのセキュリティ検証 — bash / PowerShell
 │   └── cleanup.sh / cleanup.ps1        # スタックの破棄 — bash / PowerShell
+├── docs/
+│   ├── streaming-timeout-limits.md     # ストリーミングのタイムアウト解説
+│   └── cost-budget-enforcement-in-proxy.md # 予算判定を Proxy にした経緯
 ├── test/
 │   └── remove-gateway-lambda.test.ts   # CDK アサーションテスト
 ├── package.json
@@ -150,8 +155,17 @@ agentcore-runtime-security-sample/
 
 ### 1. 依存関係のインストール
 
+macOS / Linux:
+
 ```bash
-cd agentcore-runtime-security-sample
+cd agentcore-token-cap
+npm install
+```
+
+Windows（PowerShell）:
+
+```powershell
+cd agentcore-token-cap
 npm install
 ```
 
@@ -167,7 +181,7 @@ chmod +x scripts/deploy.sh
 Windows（PowerShell）:
 
 ```powershell
-pwsh ./scripts/deploy.ps1
+./scripts/deploy.ps1
 # Windows PowerShell 5.1 の場合:
 # powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1
 ```
@@ -175,7 +189,7 @@ pwsh ./scripts/deploy.ps1
 デプロイスクリプトは以下を実行します。
 
 - 依存関係のインストール
-- CDK のブートストラップ（必要な場合）
+- CDK のブートストラップ（必要な場合のみ実行。すでにブートストラップ済みならスキップ）
 - `AgentCoreSecurityStack` のデプロイ
 - すべてのスタック出力の表示
 
@@ -210,7 +224,15 @@ $env:VPC_ID = "<VpcId from output>"
 2 つの Cognito テストユーザーを作成し、テストスクリプトが再利用するための UUID のペアを書き込みます。
 DynamoDB への書き込みはありません。Authorizer はサーバーサイドのセッションバインディングテーブルを必要としません。
 
+macOS / Linux:
+
 ```bash
+npx ts-node scripts/seed-data.ts
+```
+
+Windows（PowerShell）:
+
+```powershell
 npx ts-node scripts/seed-data.ts
 ```
 
@@ -239,7 +261,19 @@ npx ts-node scripts/seed-data.ts
 }
 ```
 
-UUID は次のコマンドで生成できます: `python3 -c "import uuid; print(uuid.uuid4())"`
+UUID は次のコマンドで生成できます。
+
+macOS / Linux:
+
+```bash
+python3 -c "import uuid; print(uuid.uuid4())"
+```
+
+Windows（PowerShell）:
+
+```powershell
+[guid]::NewGuid().ToString()
+```
 
 ### 5. セキュリティテストの実行
 
@@ -253,14 +287,14 @@ chmod +x scripts/test-security-controls.sh
 Windows（PowerShell）:
 
 ```powershell
-pwsh ./scripts/test-security-controls.ps1
+./scripts/test-security-controls.ps1
 ```
 
 ## テスト
 
 ### エンドツーエンドのセキュリティテスト
 
-`scripts/test-security-controls.sh` スクリプトは、デプロイ済みのスタックに対してセキュリティコントロールを検証します。
+`scripts/test-security-controls.sh`（PowerShell では `scripts/test-security-controls.ps1`）スクリプトは、デプロイ済みのスタックに対してセキュリティコントロールを検証します。
 
 | テスト                 | 内容                                       | 期待される結果                          |
 | ---------------------- | ------------------------------------------ | --------------------------------------- |
@@ -271,7 +305,7 @@ pwsh ./scripts/test-security-controls.ps1
 
 必要な環境変数:
 
-```bash
+```
 API_URL, USER_POOL_ID, USER_POOL_CLIENT_ID, AWS_REGION, VPC_ID
 ```
 
@@ -279,14 +313,23 @@ API_URL, USER_POOL_ID, USER_POOL_CLIENT_ID, AWS_REGION, VPC_ID
 
 CDK アサーションテストをローカルで実行します（デプロイ不要）。
 
+macOS / Linux:
+
 ```bash
+npm test
+```
+
+Windows（PowerShell）:
+
+```powershell
 npm test
 ```
 
 これらのテストは以下を検証します。
 
-- Proxy Lambda に DynamoDB 依存がないこと（`THROTTLE_TABLE_NAME` 環境変数がない）
-- Proxy Lambda のソースコードにセッション検証ロジックがないこと
+- Proxy Lambda に legacy の `SESSIONS_TABLE_NAME` 環境変数がないこと（セッションバインディングテーブルは不要。スロットル／コスト記録用に `THROTTLE_TABLE_NAME` は保持）
+- Proxy Lambda がセッション／ユーザー行（`USER#` / `INVOCATIONS#`）を読まないこと（セッション検証ロジックを持たない）
+- コスト予算の判定が Proxy 側にあり、超過時に構造化 429 を返すこと。Authorizer 側にはコスト判定がないこと
 - Authorizer のソースに `SessionRecord` / バインディングのルックアップがないこと
 - Lambda Authorizer が正しいランタイムと環境変数で存在すること
 - REQUEST タイプの Authorizer が API にアタッチされていること
@@ -297,21 +340,45 @@ npm test
 
 ### curl による手動テスト
 
+#### セッション UUID の読み込み
+
 シードスクリプトが生成した UUID を読み込みます（任意の UUID v4 が利用可能です。これらは利便性のためだけのものです）。
+
+macOS / Linux:
 
 ```bash
 SESSION_USER1=$(jq -r '.user1SessionId' scripts/seed-output.json)
 SESSION_USER2=$(jq -r '.user2SessionId' scripts/seed-output.json)
 ```
 
+Windows（PowerShell）:
+
+```powershell
+$env:SESSION_USER1 = (Get-Content scripts/seed-output.json | ConvertFrom-Json).user1SessionId
+$env:SESSION_USER2 = (Get-Content scripts/seed-output.json | ConvertFrom-Json).user2SessionId
+```
+
+#### パスワードの読み込み
+
 生成されたパスワード（シードスクリプトで作成）を読み込みます。
+
+macOS / Linux:
 
 ```bash
 PASSWORD_USER1=$(jq -r '.user1Password' scripts/seed-output.json)
 PASSWORD_USER2=$(jq -r '.user2Password' scripts/seed-output.json)
 ```
 
-認証してエージェントを呼び出します。
+Windows（PowerShell）:
+
+```powershell
+$env:PASSWORD_USER1 = (Get-Content scripts/seed-output.json | ConvertFrom-Json).user1Password
+$env:PASSWORD_USER2 = (Get-Content scripts/seed-output.json | ConvertFrom-Json).user2Password
+```
+
+#### 認証してエージェントを呼び出す
+
+macOS / Linux:
 
 ```bash
 # JWT を取得
@@ -331,7 +398,52 @@ curl -X POST "${API_URL}invoke" \
   -d '{"prompt": "Hello, what can you do?"}'
 ```
 
-セッション分離のテスト（同じ UUID を使う異なるユーザーが、異なる AgentCore セッションに割り当てられる）。
+Windows（PowerShell）:
+
+```powershell
+# JWT を取得
+$JWT = aws cognito-idp initiate-auth `
+  --region $env:AWS_REGION `
+  --client-id $env:USER_POOL_CLIENT_ID `
+  --auth-flow USER_PASSWORD_AUTH `
+  --auth-parameters "USERNAME=user1@test.com,PASSWORD=$env:PASSWORD_USER1" `
+  --query 'AuthenticationResult.IdToken' `
+  --output text
+
+# エージェントを呼び出す（PowerShell の curl は別名のため curl.exe を使う）
+curl.exe -X POST "$($env:API_URL)invoke" `
+  -H "Authorization: Bearer $JWT" `
+  -H "X-Session-Id: $env:SESSION_USER1" `
+  -H "Content-Type: application/json" `
+  -d '{\"prompt\": \"こんにちは\"}'
+```
+
+> **JWT が `None` になる場合**: コマンドは成功しているのに `AuthenticationResult.IdToken` が空（`None`）のときは、認証チャレンジ（多くは `NEW_PASSWORD_REQUIRED`）が返っています。仮パスワードが恒久化されていないのが原因です。`npx ts-node scripts/seed-data.ts` を実行し直すか、Cognito コンソールで対象ユーザーのパスワードを「恒久的に設定」してから再実行してください。`--query` を外して `aws cognito-idp initiate-auth ...` を実行すると、`ChallengeName` が返っているかを確認できます。
+
+#### コスト予算超過時のレスポンス
+
+日次または週次のコスト予算を超えると、Proxy は AgentCore を呼ばずに **HTTP 429** と次のような本文を返します（`Retry-After` ヘッダーにリセットまでの秒数が入ります）。
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "COST_LIMIT_EXCEEDED",
+    "scope": "daily",
+    "usedUsd": 5.0012,
+    "limitUsd": 5.0,
+    "resetsAt": "2026-06-04T00:00:00+09:00"
+  }
+}
+```
+
+`scope` は `daily` または `weekly`、`resetsAt` は日次なら翌 JST 0:00、週次なら翌週月曜 JST 0:00 です。
+
+#### セッション分離のテスト
+
+セッション分離のテスト（同じ UUID を使う異なるユーザーが、異なる AgentCore セッションに割り当てられる）。`$JWT_USER2`（PowerShell では `$env:JWT_USER2`）には、上記と同じ手順で `user2@test.com` / `$PASSWORD_USER2` から取得した JWT をセットしてください。
+
+macOS / Linux:
 
 ```bash
 # UUID X を使う User1 → AgentCore セッション sha256(X:user1-sub)
@@ -344,6 +456,19 @@ curl -X POST "${API_URL}invoke" \
   -d '{"prompt": "Different user, different session"}'
 ```
 
+Windows（PowerShell）:
+
+```powershell
+# UUID X を使う User1 → AgentCore セッション sha256(X:user1-sub)
+# UUID X を再利用する User2 → AgentCore セッション sha256(X:user2-sub)
+# 両方の呼び出しが成功し、状態を共有することはない。
+curl.exe -X POST "$($env:API_URL)invoke" `
+  -H "Authorization: Bearer $env:JWT_USER2" `
+  -H "X-Session-Id: $env:SESSION_USER1" `
+  -H "Content-Type: application/json" `
+  -d '{\"prompt\": \"Different user, different session\"}'
+```
+
 ## デプロイされるリソース
 
 | リソース                                                       | 目的                                                                               |
@@ -351,9 +476,9 @@ curl -X POST "${API_URL}invoke" \
 | VPC（プライベートサブネットのみ）                              | ネットワーク分離、インターネット egress なし                                       |
 | VPC エンドポイント（DynamoDB、CloudWatch、Lambda、Bedrock AgentCore） | AWS サービスへのプライベート接続                                                   |
 | Cognito ユーザープール + クライアント                          | JWT ベースの認証                                                                   |
-| DynamoDB スロットルテーブル                                    | ユーザーごとのセッションカウンターとセッションごとの呼び出しカウンター（セッションバインディングなし） |
+| DynamoDB スロットルテーブル                                    | セッション／呼び出しカウンター + 日次・週次のトークン／コスト計上（セッションバインディングなし） |
 | Lambda Authorizer                                              | JWT 検証 + 合成セッションハッシュ + スロットリング                                 |
-| Proxy Lambda（VPC 内）                                         | AgentCore Runtime への薄いパススルー                                               |
+| Proxy Lambda（VPC 内）                                         | AgentCore Runtime へのパススルー + コスト計上 + 予算判定（429）                     |
 | REST API Gateway                                               | カスタム Authorizer を備えた単一のエントリポイント                                 |
 | AgentCore Runtime + Strands Agent                              | Bedrock AgentCore 上でホストされる AI エージェント                                 |
 | CloudWatch ロググループ                                        | 構造化された監査ログ                                                               |
@@ -372,7 +497,7 @@ chmod +x scripts/cleanup.sh
 Windows（PowerShell）:
 
 ```powershell
-pwsh ./scripts/cleanup.ps1
+./scripts/cleanup.ps1
 ```
 
 これは `cdk destroy --force` を実行し、プロビジョニングされたすべてのリソースを削除します。
@@ -380,18 +505,21 @@ pwsh ./scripts/cleanup.ps1
 ## カスタマイズ
 
 - **VPC CIDR**: スタックの props または CDK コンテキストで `vpcCidr` を渡します（`-c vpcCidr=10.1.0.0/16`）
-- **エージェントコード**: `agent/handler.py` を独自の Strands Agents エージェントに置き換えます
+- **エージェントコード**: `agent/handler.py` を独自の Strands Agents エージェントに置き換えます（差し替え時は `_tokenUsage` センチネルを同じ形式で出力すること）
 - **スロットル制限**: Authorizer Lambda の `MAX_SESSIONS_PER_USER`、`MAX_INVOCATIONS_PER_SESSION`、`SESSION_TTL_HOURS` 環境変数を調整します
+- **コスト予算と単価**: Proxy Lambda の `MAX_DAILY_COST_USD`、`MAX_WEEKLY_COST_USD`、`MODEL_PRICING` 環境変数を調整します
 - **モニタリング**: 通知のために CloudWatch アラームに SNS トピックを追加します
 - **Authorizer キャッシュ**: 本番ワークロード向けに API Gateway の Authorizer 結果キャッシュ（TTL）を有効にします
 
 ## 主要な設計上の決定
 
-- **直接の API Gateway → AgentCore 統合ではなく Proxy Lambda を採用**: API Gateway REST API は、Bedrock Agent Runtime との直接的な AWS サービス統合をサポートしていません（サポート対象サービスのリストに含まれておらず、AgentCore はストリーミングレスポンスを使用します）。Proxy Lambda は AgentCore Runtime を呼び出すだけの薄いパススルーであり、セッション検証も DynamoDB 依存もありません。すべてのセキュリティチェックは Lambda Authorizer が担当します。
+- **直接の API Gateway → AgentCore 統合ではなく Proxy Lambda を採用**: API Gateway REST API は、Bedrock Agent Runtime との直接的な AWS サービス統合をサポートしていません（サポート対象サービスのリストに含まれておらず、AgentCore はストリーミングレスポンスを使用します）。Proxy Lambda は AgentCore Runtime を呼び出すパススルーであることに加え、**トークン／コストの計上と日次・週次のコスト予算の判定（超過時は構造化 429）** を担います。セッション検証は行わず、認証とセッション／呼び出し制限は Lambda Authorizer が担当します。
+
+- **コスト予算の判定を Authorizer ではなく Proxy に配置**: REQUEST 型 Lambda Authorizer は汎用の Allow/Deny（拒否時は固定の 403）しか返せず、「どの予算をいくら超過し、いつ復活するか」をクライアントへ返せません。本文・ヘッダー・ステータスを自由に組み立てられる Proxy（バックエンド統合）で判定することで、`429` + 構造化ボディ + `Retry-After` を返せます。認証・セッション系の拒否は意図的に汎用 403 のままにしています（内部状態を晒さないため）。詳細は [`docs/cost-budget-enforcement-in-proxy.md`](docs/cost-budget-enforcement-in-proxy.md)。
 
 - **Lambda Authorizer は VPC 外で実行**: Authorizer は JWT 署名を検証するために Cognito の JWKS エンドポイントに到達する必要があります。VPC 外で実行することで、Cognito の VPC エンドポイントが不要になります。DynamoDB へのアクセスはパブリックエンドポイント経由で機能します。
 
-- **Proxy Lambda は VPC 内で実行**: Proxy Lambda はインターネット egress のないプライベートサブネットで実行され、VPC エンドポイントを介してのみ AgentCore Runtime に到達できることを保証します。VPC エンドポイントポリシーは、アクセスを Proxy Lambda の実行ロールのみに制限します。
+- **Proxy Lambda は VPC 内で実行**: Proxy Lambda はインターネット egress のないプライベートサブネットで実行され、VPC エンドポイントを介してのみ AgentCore Runtime に到達できることを保証します。VPC エンドポイントポリシーは、アクセスを Proxy Lambda の実行ロールのみに制限します。Proxy は DynamoDB（コスト計上・予算判定）にゲートウェイ型 VPC エンドポイント経由で到達します。
 
 ## 推奨事項
 
